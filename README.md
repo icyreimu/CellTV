@@ -11,8 +11,6 @@ An IPTV player for the PlayStation 3 with custom firmware or HEN, based on
 
 CellTV contains no channels. You add your own provider or playlist; use only sources you are entitled to.
 
-**State:** works in the RPCS3 emulator. Nobody has reported on a real PS3 yet, so please do.
-
 ## What it does
 
 - Xtream Codes logins (live TV, films, series, now/next) and M3U playlists
