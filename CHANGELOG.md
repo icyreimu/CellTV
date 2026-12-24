@@ -4,6 +4,8 @@
 
 Fixes leftovers of the playback bar in the black strips of widescreen films.
 
+- First version published on GitHub. The README explains how to install it and add your channels.
+
 ## 0.2.0
 
 Controller icons, animations, a playback bar that hides itself, and updates from within CellTV.
