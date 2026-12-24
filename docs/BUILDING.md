@@ -26,7 +26,9 @@ To publish a version:
 
 1. Change `APP_VERSION` in `src/celltv.h`.
 2. Add a section for it at the top of `CHANGELOG.md`. Its first line is what CellTV shows to users.
-3. Commit, then tag it: `git tag v0.3.0 && git push origin main v0.3.0`
+3. Push that to `main`.
+4. On GitHub, open **Actions > Build**, press **Run workflow** and confirm. Pushing a tag such as `v0.3.0`
+   does the same.
 
 GitHub then builds it and publishes a release with `CellTV.pkg`, `EBOOT.BIN` and `update.txt`.
 `make release` makes the same three files in `build/release`.
