@@ -1,0 +1,135 @@
+diff --git a/libavformat/Makefile b/libavformat/Makefile
+index 0f340f7..eeb32ad 100644
+--- a/libavformat/Makefile
++++ b/libavformat/Makefile
+@@ -619,6 +619,7 @@ OBJS-$(CONFIG_DATA_PROTOCOL)             += data_uri.o
+ OBJS-$(CONFIG_FFRTMPCRYPT_PROTOCOL)      += rtmpcrypt.o rtmpdigest.o rtmpdh.o
+ OBJS-$(CONFIG_FFRTMPHTTP_PROTOCOL)       += rtmphttp.o
+ OBJS-$(CONFIG_FILE_PROTOCOL)             += file.o
++OBJS-$(CONFIG_CELLTVHTTP_PROTOCOL) += celltvproto.o
+ OBJS-$(CONFIG_FTP_PROTOCOL)              += ftp.o urldecode.o
+ OBJS-$(CONFIG_GOPHER_PROTOCOL)           += gopher.o
+ OBJS-$(CONFIG_GOPHERS_PROTOCOL)          += gopher.o
+diff --git a/libavformat/celltvproto.c b/libavformat/celltvproto.c
+new file mode 100644
+index 0000000..542d8e9
+--- /dev/null
++++ b/libavformat/celltvproto.c
+@@ -0,0 +1,104 @@
++/*
++ * CellTV: "http" and "https" protocols backed by the application's own HTTP client.
++ * This file is part of CellTV, GPL-3.0-or-later.
++ */
++#include "libavutil/opt.h"
++#include "libavutil/avstring.h"
++#include "libavutil/error.h"
++#include "avformat.h"
++#include "url.h"
++
++extern void   *celltv_net_open(const char *url, int64_t off, int64_t end, int64_t *size, int *seekable, int *status);
++extern int     celltv_net_read(void *h, unsigned char *buf, int size);
++extern void    celltv_net_close(void *h);
++extern int     celltv_net_aborted(void);
++
++typedef struct Ctx {
++    const AVClass *class;
++    void   *h;
++    int64_t pos, size, off, end;
++    int     seekable;
++    char   *url;
++} Ctx;
++
++#define OFF(x) offsetof(Ctx, x)
++static const AVOption options[] = {
++    { "offset",     "first byte", OFF(off), AV_OPT_TYPE_INT64, { .i64 = 0 }, 0, INT64_MAX, AV_OPT_FLAG_DECODING_PARAM },
++    { "end_offset", "stop byte",  OFF(end), AV_OPT_TYPE_INT64, { .i64 = 0 }, 0, INT64_MAX, AV_OPT_FLAG_DECODING_PARAM },
++    { NULL }
++};
++static const AVClass cls = { "celltv_http", av_default_item_name, options, LIBAVUTIL_VERSION_INT };
++
++static int maperr(int st)
++{
++    if (celltv_net_aborted()) return AVERROR_EXIT;
++    switch (st) {
++    case 401: return AVERROR_HTTP_UNAUTHORIZED;
++    case 403: return AVERROR_HTTP_FORBIDDEN;
++    case 404: return AVERROR_HTTP_NOT_FOUND;
++    }
++    if (st >= 500) return AVERROR_HTTP_SERVER_ERROR;
++    if (st >= 400) return AVERROR_HTTP_OTHER_4XX;
++    return AVERROR(EIO);
++}
++
++static int c_open(URLContext *u, const char *url, int flags)
++{
++    Ctx *c = u->priv_data;
++    int st = 0;
++    if (flags & AVIO_FLAG_WRITE) return AVERROR(ENOSYS);
++    c->url = av_strdup(url);
++    c->pos = c->off;
++    c->h = celltv_net_open(url, c->off, c->end, &c->size, &c->seekable, &st);
++    if (!c->h) { av_freep(&c->url); return maperr(st); }
++    u->is_streamed = !c->seekable;
++    return 0;
++}
++
++static int c_read(URLContext *u, unsigned char *buf, int n)
++{
++    Ctx *c = u->priv_data;
++    int r;
++    if (!c->h) return AVERROR(EIO);
++    r = celltv_net_read(c->h, buf, n);
++    if (r > 0) { c->pos += r; return r; }
++    if (celltv_net_aborted()) return AVERROR_EXIT;
++    return r == 0 ? AVERROR_EOF : AVERROR(EIO);
++}
++
++static int64_t c_seek(URLContext *u, int64_t off, int whence)
++{
++    Ctx *c = u->priv_data;
++    void *h;
++    int64_t sz; int sk, st = 0;
++    if (whence == AVSEEK_SIZE) return c->size > 0 ? c->size : AVERROR(ENOSYS);
++    if (whence == SEEK_CUR) off += c->pos;
++    else if (whence == SEEK_END) { if (c->size <= 0) return AVERROR(ENOSYS); off += c->size; }
++    if (off < 0) return AVERROR(EINVAL);
++    if (off == c->pos) return off;
++    if (!c->seekable) return AVERROR(ENOSYS);
++    /* Close first: many IPTV accounts allow a single connection. */
++    if (c->h) { celltv_net_close(c->h); c->h = NULL; }
++    if (c->size > 0 && off >= c->size) { c->pos = off; return off; }
++    h = celltv_net_open(c->url, off, c->end, &sz, &sk, &st);
++    if (!h) return maperr(st);
++    c->h = h;
++    c->pos = off;
++    return off;
++}
++
++static int c_close(URLContext *u)
++{
++    Ctx *c = u->priv_data;
++    if (c->h) celltv_net_close(c->h);
++    c->h = NULL;
++    av_freep(&c->url);
++    return 0;
++}
++
++#define P(sym, nm) const URLProtocol ff_##sym##_protocol = { \
++    .name = nm, .url_open = c_open, .url_read = c_read, .url_seek = c_seek, .url_close = c_close, \
++    .priv_data_size = sizeof(Ctx), .priv_data_class = &cls, \
++    .flags = URL_PROTOCOL_FLAG_NETWORK, .default_whitelist = "http,https,crypto" }
++P(celltvhttp, "http");
++P(celltvhttps, "https");
+diff --git a/libavformat/protocols.c b/libavformat/protocols.c
+index fb6fabd..a568d68 100644
+--- a/libavformat/protocols.c
++++ b/libavformat/protocols.c
+@@ -23,6 +23,8 @@
+ 
+ #include "url.h"
+ 
++extern const URLProtocol ff_celltvhttp_protocol;
++extern const URLProtocol ff_celltvhttps_protocol;
+ extern const URLProtocol ff_async_protocol;
+ extern const URLProtocol ff_bluray_protocol;
+ extern const URLProtocol ff_cache_protocol;

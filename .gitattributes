@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.png binary
+*.ttf binary
+*.patch -text
+src/stb_truetype.h linguist-vendored
+test/stb_image_write.h linguist-vendored

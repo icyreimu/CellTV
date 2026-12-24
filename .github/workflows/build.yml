@@ -1,0 +1,68 @@
+# Builds the .pkg for every change. A tag such as v0.2.0 also publishes a release, which is where
+# CellTV looks for updates.
+name: Build
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libelf1t64 libgmp10 patch
+      - name: Toolchain and libraries from an earlier run
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ps3dev
+            deps/mbedtls
+            deps/ffmpeg-ps3
+          key: deps-${{ hashFiles('tools/get-*.sh', 'deps/ffmpeg*') }}
+      - name: Set paths
+        run: |
+          echo "PS3DEV=$PWD/ps3dev" >> "$GITHUB_ENV"
+          echo "PSL1GHT=$PWD/ps3dev" >> "$GITHUB_ENV"
+          echo "$PWD/ps3dev/bin" >> "$GITHUB_PATH"
+          echo "$PWD/ps3dev/ppu/bin" >> "$GITHUB_PATH"
+      - name: Get the toolchain and build the libraries
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: tools/get-toolchain.sh && tools/get-deps.sh
+      - name: The tag must match the version in the program
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: grep -qxF "#define APP_VERSION \"${GITHUB_REF_NAME#v}\"" src/celltv.h
+      - name: Build
+        run: make -j"$(nproc)" release UPDATE_REPO="$GITHUB_REPOSITORY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CellTV
+          path: |
+            build/release/
+            build/release-notes.md
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: CellTV
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "CellTV ${GITHUB_REF_NAME#v}" --notes-file release-notes.md \
+            release/CellTV.pkg release/EBOOT.BIN release/update.txt

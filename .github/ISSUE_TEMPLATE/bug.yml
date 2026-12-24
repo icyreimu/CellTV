@@ -1,0 +1,28 @@
+name: Something does not work
+description: A crash, a channel that does not play, or a wrong picture
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never post your playlist link, server address, username or password.** Anyone who has them can use your subscription.
+  - type: input
+    id: version
+    attributes: { label: CellTV version, description: Shown at the bottom of Settings }
+    validations: { required: true }
+  - type: dropdown
+    id: where
+    attributes: { label: "Where does it run?", options: [PS3 with custom firmware, PS3 with HEN, RPCS3] }
+    validations: { required: true }
+  - type: textarea
+    id: what
+    attributes: { label: "What happened?", description: "What did you press, and what did you expect?" }
+    validations: { required: true }
+  - type: textarea
+    id: details
+    attributes: { label: Channel details, description: "For a channel that does not play: the line you see after pressing Select while watching" }
+  - type: textarea
+    id: log
+    attributes:
+      label: log.txt
+      description: From /dev_hdd0/game/CLTV00001/USRDIR/. Copy it before starting CellTV again. It can contain your server's name, so remove that first.
+      render: text

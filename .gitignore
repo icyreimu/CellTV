@@ -1,0 +1,18 @@
+/build/
+/ps3dev/
+/ps3dev.tar.gz
+/deps/src/
+/deps/mbedtls/
+/deps/ffmpeg-ps3/
+/sim/sim
+/sim/shots/
+/test/media/
+*.o
+*.pkg
+*.self
+# your own login and channel lists never belong in the repository
+source.txt
+celltv.txt
+*.m3u
+*.m3u8
+log.txt
