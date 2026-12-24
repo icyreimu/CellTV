@@ -83,5 +83,7 @@ not your password. Remove the server's name before posting it.
 [Changes](CHANGELOG.md) · [Building](docs/BUILDING.md) · [Testing](docs/TESTING.md) ·
 [Contributing](CONTRIBUTING.md) · [Notices](NOTICE.md)
 
+Made by [icyreimu](https://github.com/icyreimu). Based on [OpenTV](https://github.com/opentvproject/opentv).
+
 GNU General Public License, version 3 or later. No warranty. Not affiliated with OpenTV or Sony.
 Screenshots show invented channels and test pictures.
