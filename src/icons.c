@@ -44,7 +44,7 @@ static struct Icons {
     /* the file: tile number i belongs to saved[i]. map finds a key: number + 1, or 0 */
     FILE *data, *index; uint64_t saved[SAVED]; uint16_t map[SAVED * 2]; uint32_t next;
     struct { uint64_t key; int64_t until; } skip[SKIPS]; int nskip;      /* not asked again before that time */
-    struct { unsigned host; int fails; int64_t until; } host[HOSTS];
+    struct { unsigned host; int fails, down; int64_t until; } host[HOSTS]; unsigned asks[THREADS];      /* the server a thread is asking */
     volatile int news;                 /* counts tiles that arrived for the screen */
     int got, loaded, none, kb;         /* for the log */
 } *I;
@@ -87,29 +87,36 @@ static unsigned host_of(const char *url)
     memcpy(h, p + 3, n); h[n] = 0;
     return text_hash(h);
 }
+/* A server in trouble gets a pause. If it could not even be reached, one thread tries until it is back. */
 static int host_rests(const char *url, int64_t now)
 {
-    unsigned h = host_of(url); int i;
-    for (i = 0; i < HOSTS; i++) if (I->host[i].host == h) return now < I->host[i].until;
+    unsigned h = host_of(url); int i, j;
+    for (i = 0; i < HOSTS; i++) if (I->host[i].host == h) {
+        if (now < I->host[i].until) return 1;
+        if (I->host[i].down) for (j = 0; j < THREADS; j++) if (I->busy[j] && I->asks[j] == h) return 1;
+        return 0;
+    }
     return 0;
 }
 
 /* ---- */
 
-/* A server that cannot be reached, or twice does not answer, is left alone, longer each time. */
+/* A server that cannot be reached, or twice does not answer, is left alone for a while. */
 enum { HOST_OK, HOST_SILENT, HOST_DOWN };
-static void host_result(const char *url, int what)
+static void host_result(const char *url, int what, const char *why)
 {
     unsigned h = host_of(url); int i, at = 0;
     mutex_lock(I->m);
     for (i = 0; i < HOSTS; i++) { if (I->host[i].host == h) { at = i; break; } if (I->host[i].until < I->host[at].until) at = i; }
-    if (I->host[at].host != h && what != HOST_OK) { I->host[at].host = h; I->host[at].fails = 0; I->host[at].until = 0; }
+    if (I->host[at].host != h && what != HOST_OK) { I->host[at].host = h; I->host[at].fails = I->host[at].down = 0; I->host[at].until = 0; }
     if (I->host[at].host == h) {
         int64_t now = now_us();
+        I->host[at].down = what == HOST_DOWN;
         if (what == HOST_OK) I->host[at].fails = I->host[at].until = 0;
         else if (now >= I->host[at].until) {                /* otherwise another thread was told the same */
             int n = ++I->host[at].fails;
-            if (what == HOST_DOWN || n > 1) I->host[at].until = now + (n > 4 ? 60 : 5 << (n - 1)) * 1000000LL;
+            if (what == HOST_DOWN || n > 1) I->host[at].until = now + (n > 4 ? 15 : 5) * 1000000LL;
+            if (n == 1 || n == 5) LOG("icons: %s", why);
         }
     }
     mutex_unlock(I->m);
@@ -128,7 +135,7 @@ static uint64_t next_job(int me, char *url, int *rec)
         if (j < THREADS) continue;                   /* another thread is at it */
         r = in_file(q);
         if (me == FILE_THREAD) { if (r >= 0) { k = q; *rec = r; } }
-        else if (r < 0 && I->ready && !paused && now - I->moved > REST && I->skip[skip_at(q)].until <= now && !host_rests(I->url[i], now)) { k = q; strcpy(url, I->url[i]); }
+        else if (r < 0 && I->ready && !paused && now - I->moved > REST && I->skip[skip_at(q)].until <= now && !host_rests(I->url[i], now)) { k = q; strcpy(url, I->url[i]); I->asks[me] = host_of(url); }
     }
     if (k) { I->busy[me] = k; I->since[me] = now; I->stop[me] = 0; }
     mutex_unlock(I->m);
@@ -240,8 +247,11 @@ static int fetch(int me, const char *url, uint8_t **buf, int *cap)
     Http *h = http_open(url, "Accept: image/png,image/jpeg,image/webp,image/gif\r\n", 0, 0, HTTP_KEEP | HTTP_QUICK, &I->stop[me], &status, err, sizeof err);
     if (!h) {
         if (I->stop[me]) return -2;
-        if (status > 0 && status < 500 && status != 408 && status != 429) { host_result(url, HOST_OK); return 0; }
-        host_result(url, status < 0 || status == 429 || status == 503 ? HOST_DOWN : HOST_SILENT);
+        if (status > 0 && status < 500 && status != 408 && status != 429) {
+            if (!I->none) LOG("icons: %s", err);
+            host_result(url, HOST_OK, err); return 0;
+        }
+        host_result(url, status < 0 || status == 429 || status == 503 ? HOST_DOWN : HOST_SILENT, err);
         return status < 0 ? -2 : -1;
     }
     for (r = http_size(h) > BIGGEST ? -2 : 1; r > 0; ) {
@@ -257,7 +267,7 @@ static int fetch(int me, const char *url, uint8_t **buf, int *cap)
     http_close(h);
     if (I->stop[me]) return -2;
     if (r == -2) return 0;
-    host_result(url, r ? HOST_SILENT : HOST_OK);
+    host_result(url, r ? HOST_SILENT : HOST_OK, "a download broke off");
     if (r) return -1;
     memset(*buf + n, 0, 64);
     return n;
@@ -288,7 +298,7 @@ static void stop_downloads(void) { int i; for (i = NET1; i < THREADS; i++) I->st
 
 void icons_view(const char *const *url, int n, int nvis, IconView *out)
 {
-    uint64_t key[ICONS_MAX]; int i, j; int64_t now = now_us();
+    uint64_t key[ICONS_MAX] = { 0 }; int i, j; int64_t now = now_us();
     memset(out, 0, nvis * sizeof *out);
     if (!I || I->quit) return;
     for (i = 0; i < n; i++) key[i] = url[i] ? key_of(url[i]) : 0;
@@ -296,8 +306,12 @@ void icons_view(const char *const *url, int n, int nvis, IconView *out)
     if (n != I->nwant || nvis != I->nvis || memcmp(key, I->want, n * sizeof *key)) {
         for (i = 0; i < n; i++) if (url[i]) snprintf(I->url[i], ICON_URL, "%s", url[i]);
         memcpy(I->want, key, n * sizeof *key); I->nwant = n; I->nvis = nvis; I->moved = now;
-        /* a slow download for a row that is long gone makes way */
-        for (j = NET1; j < THREADS; j++) if (I->busy[j] && now - I->since[j] > 1000000 && wanted(I->busy[j]) < 0) I->stop[j] = 1;
+        /* a slow download for a row that is long gone makes way, unless the new rows need the same server:
+         * then the connection will soon be useful, and starting over would only take longer */
+        for (j = NET1; j < THREADS; j++) if (I->busy[j] && now - I->since[j] > 1000000 && wanted(I->busy[j]) < 0) {
+            for (i = 0; i < n && !(url[i] && host_of(url[i]) == I->asks[j]); i++) ;
+            if (i == n) I->stop[j] = 1;
+        }
     }
     I->tick++;
     for (i = 0; i < n; i++) {

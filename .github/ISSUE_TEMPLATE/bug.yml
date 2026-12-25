@@ -24,5 +24,5 @@ body:
     id: log
     attributes:
       label: log.txt
-      description: From /dev_hdd0/game/CLTV00001/USRDIR/. Copy it before starting CellTV again. It can contain your server's name, so remove that first.
+      description: From /dev_hdd0/game/CLTV00001/USRDIR/. If you started CellTV again since, take log-before.txt. It can contain your server's name, so remove that first.
       render: text

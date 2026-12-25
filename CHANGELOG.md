@@ -1,5 +1,21 @@
 # Changes
 
+## 0.3.1
+
+More free channels play: those behind forwarding addresses, and those with separate sound. Icons load further ahead.
+
+- Channels whose address forwards to another server now play. Before, CellTV looked for the pieces of the
+  channel on the first server and said "No picture or sound found in this stream".
+- Channels that offer several versions with separate sound start faster: CellTV picks one version, instead of
+  opening all of them.
+- Picture and sound stay together when the time in a channel jumps, for instance around advertisements.
+- Channels sent in pieces of MP4 no longer use more and more memory while you watch.
+- Channels sent as DASH: CellTV looks for the same channel as HLS on that server.
+- Says why a channel does not play: not offered in your country, DASH only, or a web page instead of a channel.
+- Icons: loads three pages ahead instead of one, waits longer for slow servers, and no longer starts over when
+  you scroll. If a server does not answer, CellTV asks again every few seconds.
+- Keeps the log of the time before as `log-before.txt`, and writes down which server a problem came from.
+
 ## 0.3.0
 
 Channel icons (off by default, see Settings), and faster lists, channel changes and https.

@@ -628,7 +628,13 @@ static void draw_list(List *l, int x, int y, int w, int n, int sel, int focus, R
     if (icon) {
         const char *url[ICONS_MAX]; int k, all = m;
         for (i = 0; i < m; i++) url[i] = icon(first + i);
-        for (k = 0; k < ROWS && all < ICONS_MAX; k++) { i = l->up ? first - 1 - k : first + m + k; if (i >= 0 && i < n) url[all++] = icon(i); }      /* the ones that come next */
+        /* and the ones that come next: three pages ahead, one behind */
+        for (k = 0; k < ROWS * 4 && all < ICONS_MAX; k++) {
+            int away = k < ROWS * 3 ? k + 1 : ROWS * 3 - k - 1;
+            if (l->up) away = -away;
+            i = away > 0 ? first + m - 1 + away : first + away;
+            if (i >= 0 && i < n) url[all++] = icon(i);
+        }
         icons_view(url, all, m, view);
     }
     ui_clip(x, y, w, h);

@@ -9,7 +9,7 @@
 #include <stddef.h>
 
 #define APP_NAME    "CellTV"
-#define APP_VERSION "0.3.0"
+#define APP_VERSION "0.3.1"
 
 /* ---- platform (plat_ps3.c / plat_host.c) ---- */
 typedef struct Mutex Mutex;
@@ -45,6 +45,7 @@ enum {
 Http *http_open(const char *url, const char *headers, int64_t off, int64_t end, int flags,
                 volatile int *abort_flag, int *status, char *err, size_t errsz);
 int   http_read(Http *h, void *buf, int n);   /* >0 bytes, 0 end, <0 error */
+int   http_peek(Http *h, char *b, int n);  /* what comes next, without taking it; returns how much */
 int64_t http_size(Http *h);                  /* total size or 0 */
 int   http_seekable(Http *h);
 const char *http_url(Http *h);                /* after redirects */
@@ -132,7 +133,7 @@ int   shrink_icon(Shrinker *s, const uint8_t *file, int n, uint32_t *tile, volat
 void  blank_icon(uint32_t *tile);            /* for channels without an icon, or while it is not here yet */
 
 /* ---- icons.c: channel icons. All of it is for the main thread and returns at once. ---- */
-#define ICONS_MAX 32
+#define ICONS_MAX 64
 typedef struct {
     const uint32_t *pix;                     /* ICON_W x ICON_H, good until the next icons_view; or NULL */
     int64_t at;                              /* when it arrived */

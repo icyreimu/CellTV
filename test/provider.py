@@ -10,6 +10,8 @@
 Login: viewer, password: p@ss w&rd. Channels from 200 on start in the middle of the stream like real
 ones, and every fifth of them loses packets. /get.php refuses with error 884 like some providers do.
 Of the channel icons, some are missing, damaged, huge, slow, or on a server that does not exist.
+/free.m3u is a playlist of free channels as broadcasters offer them: behind addresses that forward to
+another server, with picture and sound apart, as DASH, or not for every country. It needs --https.
 With --log, every request is printed with its time.
 """
 import base64, functools, http.server, json, math, os, random, ssl, struct, subprocess, sys, threading, time, urllib.parse as U, zlib
@@ -124,6 +126,25 @@ API = {
     'get_short_epg': {'epg_listings': [{'title': b64(EPG[0]), 'start': '2026-12-23 18:00:00'}, {'title': b64(EPG[1]), 'start': 'x'}]},
 }
 READY = {id(o): json.dumps(o).encode() for o in API.values()}     # so that tests do not measure this script
+# ---- free channels: name, address ----
+FREE = [('Forwarded', '/go/relinker.htm?cont=1&output=7'), ('Forwarded, several versions', '/go/relinker.htm?cont=2'), ('Several versions', '/cdn/apart/master.m3u8'),
+        ('DASH and HLS', '/cdn/a.isml/manifest.mpd'), ('DASH and HLS, other name', '/cdn/b/channel.mpd?sec=1'), ('DASH and HLS, other folder', '/cdn/DASH/c/live.mpd'),
+        ('DASH only', '/cdn/d/channel.mpd'), ('Not in this country', '/go/relinker.htm?cont=3'), ('A web page', '/cdn/page'), ('A forwarded stream', '/go/relinker.htm?cont=4'),
+        ('A forwarded film', '/go/relinker.htm?cont=5'), ('Gone', '/cdn/gone.m3u8'), ('Refused', '/cdn/refused')]
+FREE += [('Channel %d' % i, '/go/relinker.htm?cont=%d' % (i % 2 + 1)) for i in range(len(FREE), 38)]
+CDN = 'https://localhost:8443'
+GO = {'1': CDN + '/cdn/whole/live.m3u8?token=a%2Fb', '2': CDN + '/cdn/apart/master.m3u8', '3': CDN + '/cdn/video_no_available.mp4', '4': CDN + '/live/viewer/x/106.ts', '5': CDN + '/film.mp4'}
+def free_list(): return ('#EXTM3U\n' + ''.join('#EXTINF:-1 group-title="Free" tvg-logo="%s/logo/%d.png",%s\n%s%s\n' % (CDN, i, n, 'http://127.0.0.1:8099' if a.startswith('/go/') else CDN, a) for i, (n, a) in enumerate(FREE))).encode()
+VERSIONS = '#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="low",NAME="it",DEFAULT=YES,URI="bad.m3u8"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="best",NAME="second, with a comma",URI="bad.m3u8"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="best",NAME="it",DEFAULT=YES,AUTOSELECT=YES,URI="sound.m3u8"\n' + ''.join('#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=9%s,BANDWIDTH=%s,RESOLUTION=%s,CODECS="%s,mp4a.40.2",AUDIO="%s"\n%s\n' % (b, b, r, c, a, u) for b, r, c, a, u in (
+    ('800000', '640x360', 'avc1.4d401e', 'low', 'low1.m3u8'), ('1800000', '960x540', 'avc1.4d401f', 'low', 'low2.m3u8'), ('4000000', '1280x720', 'avc1.64001f', 'best', 'picture.m3u8'),
+    ('5000000', '1920x1080', 'hvc1.1.6.L120.90', 'best', 'hevc.m3u8'), ('9000000', '3840x2160', 'avc1.640033', 'best', 'uhd.m3u8')))
+def pieces(first, name, count, seconds=4):
+    """A live playlist: the last six of an endless row of pieces."""
+    n = int(time.time() / seconds); o = '#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:%d\n' % (n - 6)
+    if first: o += '#EXT-X-MAP:URI="%s"\n' % first
+    for i in range(n - 6, n): o += ('#EXT-X-DISCONTINUITY\n' if i % count == 0 else '') + '#EXTINF:4.0,\n%s\n' % (name % (i % count))
+    return o.encode()
+
 STREAMS = [('live.ts', 0), ('sd.ts', 0), ('hd.ts', 0), ('i50.ts', 0), ('live.ts', .002)]
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -189,6 +210,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if ahead > 0: time.sleep(ahead)
             if seconds and time.time() - start > seconds: return
 
+    def cdn(self, p):
+        hls = 'application/vnd.apple.mpegurl'
+        if p in ('apart/master.m3u8', 'a.isml/index.m3u8', 'b/channel.m3u8'): return self.send(VERSIONS.encode(), hls)
+        if p in ('whole/live.m3u8', 'HLS/c/live.m3u8'): return self.send(pieces('', 'v%d.ts', 15), hls)
+        if p.endswith('/picture.m3u8'): return self.send(pieces('v.mp4', 'v%d.m4s', 15), hls)
+        if p.endswith('/sound.m3u8'): return self.send(pieces('a.mp4', 'a%d.m4s', 15), hls)
+        if p.endswith('.mpd'): return self.send(b'<?xml version="1.0" encoding="utf-8"?>\n<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic"></MPD>', 'application/dash+xml')
+        if p == 'page': return self.send(b'<!DOCTYPE html>\n<html><title>Hello</title></html>', 'text/html')
+        if p == 'video_no_available.mp4': return self.file(D + 'film.mp4')
+        if p == 'refused': return self.empty(403)
+        f = D + ('hls/' if p.endswith('.ts') else 'cmaf/') + p.split('/')[-1]
+        return self.file(f) if p.endswith(('.ts', '.m4s', '.mp4')) and os.path.isfile(f) else self.empty(404)
+
     def do_GET(self):
         u = U.urlparse(self.path); q = dict(U.parse_qsl(u.query)); p = u.path
         self.note('ask ' + (q.get('action', 'login') if q else p))
@@ -209,6 +243,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if n.isdigit() and int(n) >= 200:
                     name, loss = STREAMS[int(n) % 5]; return self.live(name, True, loss)
                 return self.empty(403)
+            elif p == '/free.m3u': return self.send(free_list(), 'audio/x-mpegurl')
+            elif p == '/go/relinker.htm' and self.server.server_port == 8099: return self.empty(302, Location=GO[q['cont']])
+            elif p.startswith('/logo/'): return self.send(logo(int(p[6:].split('.')[0]), 200))
+            elif p.startswith('/cdn/') and self.server.server_port == 8443: return self.cdn(p[5:])
             elif p == '/real/live.ts': return self.live('live.ts')
             elif p.startswith(('/movie/', '/series/')): return self.file(D + 'film.mp4')
             elif '..' not in p and os.path.isfile(D + p[1:]): return self.file(D + p[1:])

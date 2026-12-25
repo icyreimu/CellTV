@@ -388,7 +388,8 @@ int main(void)
 {
     char p[128];
     g_loglock = mutex_new();
-    snprintf(p, sizeof p, "%slog.txt", plat_data_dir);
+    /* the log of the time before stays: after a crash, that is the one that matters */
+    { char q[300]; snprintf(p, sizeof p, "%slog.txt", plat_data_dir); snprintf(q, sizeof q, "%slog-before.txt", plat_data_dir); remove(q); rename(p, q); }
     g_log = fopen(p, "w");
     LOG(APP_NAME " " APP_VERSION);
     if (screen_init()) fatal_exit("screen");

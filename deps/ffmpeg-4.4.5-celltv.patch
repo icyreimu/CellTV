@@ -12,10 +12,10 @@ index 0f340f7..eeb32ad 100644
  OBJS-$(CONFIG_GOPHERS_PROTOCOL)          += gopher.o
 diff --git a/libavformat/celltvproto.c b/libavformat/celltvproto.c
 new file mode 100644
-index 0000000..542d8e9
+index 0000000..5469236
 --- /dev/null
 +++ b/libavformat/celltvproto.c
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,109 @@
 +/*
 + * CellTV: "http" and "https" protocols backed by the application's own HTTP client.
 + * This file is part of CellTV, GPL-3.0-or-later.
@@ -29,6 +29,7 @@ index 0000000..542d8e9
 +extern void   *celltv_net_open(const char *url, int64_t off, int64_t end, int64_t *size, int *seekable, int *status);
 +extern int     celltv_net_read(void *h, unsigned char *buf, int size);
 +extern void    celltv_net_close(void *h);
++extern const char *celltv_net_url(void *h);
 +extern int     celltv_net_aborted(void);
 +
 +typedef struct Ctx {
@@ -36,13 +37,15 @@ index 0000000..542d8e9
 +    void   *h;
 +    int64_t pos, size, off, end;
 +    int     seekable;
-+    char   *url;
++    char   *url, *location;
 +} Ctx;
 +
 +#define OFF(x) offsetof(Ctx, x)
 +static const AVOption options[] = {
 +    { "offset",     "first byte", OFF(off), AV_OPT_TYPE_INT64, { .i64 = 0 }, 0, INT64_MAX, AV_OPT_FLAG_DECODING_PARAM },
 +    { "end_offset", "stop byte",  OFF(end), AV_OPT_TYPE_INT64, { .i64 = 0 }, 0, INT64_MAX, AV_OPT_FLAG_DECODING_PARAM },
++    /* where the address led to in the end: addresses inside a playlist are relative to that */
++    { "location",   "final address", OFF(location), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, AV_OPT_FLAG_DECODING_PARAM | AV_OPT_FLAG_EXPORT },
 +    { NULL }
 +};
 +static const AVClass cls = { "celltv_http", av_default_item_name, options, LIBAVUTIL_VERSION_INT };
@@ -69,6 +72,8 @@ index 0000000..542d8e9
 +    c->pos = c->off;
 +    c->h = celltv_net_open(url, c->off, c->end, &c->size, &c->seekable, &st);
 +    if (!c->h) { av_freep(&c->url); return maperr(st); }
++    av_freep(&c->location);
++    c->location = av_strdup(celltv_net_url(c->h));
 +    u->is_streamed = !c->seekable;
 +    return 0;
 +}
@@ -120,6 +125,184 @@ index 0000000..542d8e9
 +    .flags = URL_PROTOCOL_FLAG_NETWORK, .default_whitelist = "http,https,crypto" }
 +P(celltvhttp, "http");
 +P(celltvhttps, "https");
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index 1b9f7d9..cec3122 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -129,6 +129,7 @@ struct playlist {
+     unsigned int init_sec_buf_size;
+     unsigned int init_sec_data_len;
+     unsigned int init_sec_buf_read_offset;
++    char *init_sec_id;         /* CellTV: which one init_sec_buf holds */
+ 
+     char key_url[MAX_URL_SIZE];
+     uint8_t key[16];
+@@ -149,6 +150,10 @@ struct playlist {
+     int seek_flags;
+     int seek_stream_index; /* into subdemuxer stream array */
+ 
++    /* CellTV: where this playlist is, in microseconds. The timestamps can jump, for instance when
++     * advertisements begin, and not at the same moment in every playlist; mix_time runs on evenly. */
++    int64_t mix_last, mix_time;
++
+     /* Renditions associated with this playlist, if any.
+      * Alternative rendition playlists have a single rendition associated
+      * with them, and variant main Media Playlists may have
+@@ -257,6 +262,7 @@ static void free_playlist_list(HLSContext *c)
+         av_dict_free(&pls->id3_initial);
+         ff_id3v2_free_extra_meta(&pls->id3_deferred_extra);
+         av_freep(&pls->init_sec_buf);
++        av_freep(&pls->init_sec_id);
+         av_packet_free(&pls->pkt);
+         av_freep(&pls->pb.buffer);
+         ff_format_io_close(c->ctx, &pls->input);
+@@ -312,6 +318,7 @@ static struct playlist *new_playlist(HLSContext *c, const char *url,
+         return NULL;
+     }
+     pls->seek_timestamp = AV_NOPTS_VALUE;
++    pls->mix_last = AV_NOPTS_VALUE;
+ 
+     pls->is_id3_timestamped = -1;
+     pls->id3_mpegts_timestamp = AV_NOPTS_VALUE;
+@@ -1326,6 +1333,7 @@ static int update_init_section(struct playlist *pls, struct segment *seg)
+     HLSContext *c = pls->parent->priv_data;
+     int64_t sec_size;
+     int64_t urlsize;
++    char *id;
+     int ret;
+ 
+     if (seg->init_section == pls->cur_init_section)
+@@ -1336,11 +1344,24 @@ static int update_init_section(struct playlist *pls, struct segment *seg)
+     if (!seg->init_section)
+         return 0;
+ 
++    /* CellTV: each time the playlist is loaded again, the section is a new object, but nearly always the
++     * same one. The demuxer has it, so do not fetch it before every single segment. */
++    id = av_asprintf("%"PRId64" %"PRId64" %s", seg->init_section->url_offset, seg->init_section->size, seg->init_section->url);
++    if (!id)
++        return AVERROR(ENOMEM);
++    if (pls->init_sec_id && !strcmp(id, pls->init_sec_id)) {
++        av_free(id);
++        pls->cur_init_section = seg->init_section;
++        return 0;
++    }
++    av_freep(&pls->init_sec_id);
++
+     ret = open_input(c, pls, seg->init_section, &pls->input);
+     if (ret < 0) {
+         av_log(pls->parent, AV_LOG_WARNING,
+                "Failed to open an initialization section in playlist %d\n",
+                pls->index);
++        av_free(id);
+         return ret;
+     }
+ 
+@@ -1363,9 +1384,12 @@ static int update_init_section(struct playlist *pls, struct segment *seg)
+                         pls->init_sec_buf_size);
+     ff_format_io_close(pls->parent, &pls->input);
+ 
+-    if (ret < 0)
++    if (ret < 0) {
++        av_free(id);
+         return ret;
++    }
+ 
++    pls->init_sec_id = id;
+     pls->cur_init_section = seg->init_section;
+     pls->init_sec_data_len = ret;
+     pls->init_sec_buf_read_offset = 0;
+@@ -2146,13 +2170,34 @@ static AVRational get_timebase(struct playlist *pls)
+     return pls->ctx->streams[pls->pkt->stream_index]->time_base;
+ }
+ 
+-static int compare_ts_with_wrapdetect(int64_t ts_a, struct playlist *pls_a,
+-                                      int64_t ts_b, struct playlist *pls_b)
++#define MIX_JUMP (10LL * AV_TIME_BASE)
++static void follow_time(HLSContext *c, struct playlist *pls)
+ {
+-    int64_t scaled_ts_a = av_rescale_q(ts_a, get_timebase(pls_a), MPEG_TIME_BASE_Q);
+-    int64_t scaled_ts_b = av_rescale_q(ts_b, get_timebase(pls_b), MPEG_TIME_BASE_Q);
+-
+-    return av_compare_mod(scaled_ts_a, scaled_ts_b, 1LL << 33);
++    int64_t t; int i, first = pls->mix_last == AV_NOPTS_VALUE;
++    if (pls->pkt->dts == AV_NOPTS_VALUE)
++        return;
++    t = av_rescale_q(pls->pkt->dts, get_timebase(pls), AV_TIME_BASE_Q);
++    if (first)
++        pls->mix_time = t;
++    if (!first && FFABS(t - pls->mix_last) < MIX_JUMP) {
++        pls->mix_time += t - pls->mix_last;
++    } else {
++        /* the beginning, or a jump: if another playlist is there already, go by that one */
++        for (i = 0; i < c->n_playlists; i++) {
++            struct playlist *o = c->playlists[i];
++            int64_t apart;
++            if (o == pls || !o->needed || o->mix_last == AV_NOPTS_VALUE)
++                continue;
++            apart = t - o->mix_last;
++            if (FFABS(apart) < MIX_JUMP * (first ? 6 : 1)) {
++                pls->mix_time = o->mix_time + apart;
++                break;
++            }
++            if (first)
++                pls->mix_time = o->mix_time;
++        }
++    }
++    pls->mix_last = t;
+ }
+ 
+ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+@@ -2212,6 +2257,8 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+                 }
+                 av_packet_unref(pls->pkt);
+             }
++            if (pls->pkt->data)
++                follow_time(c, pls);
+         }
+         /* Check if this stream has the packet with the lowest dts */
+         if (pls->pkt->data) {
+@@ -2224,7 +2271,7 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+                 int64_t mindts  = minpls->pkt->dts;
+ 
+                 if (dts == AV_NOPTS_VALUE ||
+-                    (mindts != AV_NOPTS_VALUE && compare_ts_with_wrapdetect(dts, pls, mindts, minpls) < 0))
++                    (mindts != AV_NOPTS_VALUE && pls->mix_time < minpls->mix_time))
+                     minplaylist = i;
+             }
+         }
+@@ -2356,6 +2403,7 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+ 
+         pls->seek_timestamp = seek_timestamp;
+         pls->seek_flags = flags;
++        pls->mix_last = AV_NOPTS_VALUE;
+ 
+         if (pls != seek_pls) {
+             /* set closest segment seq_no for playlists not handled above */
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index 6ec6ebf..83dfe02 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -4844,6 +4844,20 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     if (sc->pseudo_stream_id+1 != frag->stsd_id && sc->pseudo_stream_id != -1)
+         return 0;
+ 
++    /* CellTV: in a live stream, forget the samples that were delivered already. Otherwise the list grows
++     * for as long as one watches, and if the time jumps back, new samples are taken for repeated ones. */
++    if (!(pb->seekable & AVIO_SEEKABLE_NORMAL) && !sc->index_ranges &&
++        sc->current_sample > 0 && sc->current_sample >= st->nb_index_entries) {
++        for (i = 0; i < c->frag_index.nb_items; i++) {
++            frag_stream_info = get_frag_stream_info(&c->frag_index, i, frag->track_id);
++            if (frag_stream_info)
++                frag_stream_info->index_entry = -1;
++        }
++        st->nb_index_entries = 0;
++        sc->current_sample = sc->current_index = 0;
++        sc->ctts_count = sc->ctts_index = sc->ctts_sample = 0;
++    }
++
+     // Find the next frag_index index that has a valid index_entry for
+     // the current track_id.
+     //
 diff --git a/libavformat/protocols.c b/libavformat/protocols.c
 index fb6fabd..a568d68 100644
 --- a/libavformat/protocols.c

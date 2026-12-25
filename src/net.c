@@ -41,7 +41,7 @@ int closesocket(int socket);
 /* how long to wait for a connection, and later for a server that says nothing, in microseconds */
 #define PATIENCE        15000000
 #define QUICK_CONNECT   3000000
-#define QUICK_ANSWER    6000000
+#define QUICK_ANSWER    10000000
 #define BUFSZ 32768
 
 int net_insecure;
@@ -501,7 +501,7 @@ Http *http_open(const char *url0, const char *headers, int64_t off, int64_t end,
         Url u;
         size_t n;
         int64_t clen;
-        int code, ranges, gz, close_after, reused;
+        int code, ranges, gz, close_after, reused, fresh; int64_t asked;
         if (parse_url(url, &u)) { snprintf(err, esz, "This is not a valid web address."); goto fail; }
         if ((flags & HTTP_STRICT) && !u.tls) { snprintf(err, esz, "The server tried to switch to an insecure connection."); goto fail; }
 
@@ -521,8 +521,10 @@ Http *http_open(const char *url0, const char *headers, int64_t off, int64_t end,
         if (headers && strlen(headers) < 4000) n += snprintf(req + n, 16384 - n, "%s", headers);
         n += snprintf(req + n, 16384 - n, "\r\n");
 
+        fresh = 0;
 again:
-        h = idle_take(u.host, u.port, u.tls, (flags & HTTP_STRICT) || !net_insecure);
+        asked = now_us();
+        h = fresh ? NULL : idle_take(u.host, u.port, u.tls, (flags & HTTP_STRICT) || !net_insecure);
         reused = h != NULL;
         if (!h) {
             h = calloc(1, sizeof *h);
@@ -535,8 +537,9 @@ again:
         if (!reused && (tcp_connect(h, err, esz) || (u.tls && tls_connect(h, err, esz)))) { if (status) *status = -1; goto fail; }
 
         if (raw_write(h, req, n) || read_line(h, line, 8192) < 0) {
-            /* a waiting connection can be closed by the server at the very moment it is used again */
-            if (reused && !aborted(h)) { hang_up(h); h = NULL; goto again; }
+            /* a waiting connection can be closed by the server at the very moment it is used again;
+             * but if there was a long silence, for an icon, that is an answer too */
+            if (reused && !aborted(h) && !((flags & HTTP_QUICK) && now_us() - asked >= QUICK_ANSWER)) { hang_up(h); h = NULL; fresh = 1; goto again; }
             snprintf(err, esz, "\"%.80s\" did not answer.", u.host);
             goto fail;
         }
@@ -573,7 +576,7 @@ again:
         }
         if (code < 200 || code >= 300) {
             if (status) *status = code;
-            if (code == 401 || code == 403) snprintf(err, esz, "The server refused access (error %d). Check your login, or how many devices are connected.", code);
+            if (code == 401 || code == 403) snprintf(err, esz, "The server refused access (error %d). Check your login and how many devices are connected. Some channels only work in their own country.", code);
             else if (code == 404) snprintf(err, esz, "The server has nothing at this address (error 404).");
             else if (code == 884) snprintf(err, esz, "Your provider does not allow this download (error 884). Try \"Log in with Xtream Codes\" instead.");
             else if (code >= 500 && code < 600) snprintf(err, esz, "The server has a problem (error %d). Try again later.", code);
@@ -597,25 +600,52 @@ fail:
     return NULL;
 }
 
+/* Goes to the start of the next chunk, if that is due. Returns 0 at the end of the answer, 1 if there is more. */
+static int next_chunk(Http *h)
+{
+    int r;
+    if (h->chunk_done) return 0;
+    if (h->chunk == 0) {
+        char l[128];
+        if (!h->first_chunk && read_line(h, l, sizeof l) < 0) return -1;
+        h->first_chunk = 0;
+        if (read_line(h, l, sizeof l) < 0) return -1;
+        h->chunk = strtoll(l, NULL, 16);
+        if (h->chunk <= 0) {
+            /* an empty line ends the answer, sometimes after more headers */
+            while ((r = read_line(h, l, sizeof l)) > 0) ;
+            if (r < 0) h->keep = 0;
+            h->chunk_done = 1;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Shows up to n bytes of what comes next, without taking them. */
+int http_peek(Http *h, char *b, int n)
+{
+    int have, r;
+    if (h->chunked && (r = next_chunk(h)) <= 0) return r;
+    for (;;) {
+        have = h->blen - h->bpos;
+        if (h->chunked ? have >= h->chunk : h->remain >= 0 && have >= h->remain) { have = h->chunked ? h->chunk : h->remain; break; }
+        if (have >= n) break;
+        memmove(h->buf, h->buf + h->bpos, have); h->bpos = 0; h->blen = have;
+        r = raw_read(h, h->buf + have, BUFSZ - have);
+        if (r <= 0) break;
+        h->blen += r;
+    }
+    if (have > n) have = n;
+    memcpy(b, h->buf + h->bpos, have);
+    return have;
+}
+
 int http_read(Http *h, void *out, int n)
 {
     int avail, r;
     if (h->chunked) {
-        if (h->chunk_done) return 0;
-        if (h->chunk == 0) {
-            char l[128];
-            if (!h->first_chunk && read_line(h, l, sizeof l) < 0) return -1;
-            h->first_chunk = 0;
-            if (read_line(h, l, sizeof l) < 0) return -1;
-            h->chunk = strtoll(l, NULL, 16);
-            if (h->chunk <= 0) {
-                /* an empty line ends the answer, sometimes after more headers */
-                while ((r = read_line(h, l, sizeof l)) > 0) ;
-                if (r < 0) h->keep = 0;
-                h->chunk_done = 1;
-                return 0;
-            }
-        }
+        if ((r = next_chunk(h)) <= 0) return r;
         if (n > h->chunk) n = h->chunk;
     } else if (h->remain >= 0) {
         if (!h->remain) return 0;

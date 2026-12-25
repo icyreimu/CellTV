@@ -31,6 +31,8 @@ built for big-endian powerpc64 Linux.
 Then log in at `http://127.0.0.1:8099` as `viewer` with the password `p@ss w&rd`. The top of the script
 lists its options, such as a small tidy list for screenshots or 75,000 films and series. Some of its
 channel icons are missing, damaged, huge, slow, or on servers that do not exist.
+With `--https`, `http://127.0.0.1:8099/free.m3u` is a playlist of channels as broadcasters offer them: behind
+forwarding addresses, with separate sound, as DASH, or not for this country.
 `test/update-server.py` stands in for GitHub to test the updater.
 
 ## Scripts
