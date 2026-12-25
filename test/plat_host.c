@@ -68,6 +68,20 @@ static void shot(const char *n)
     for (x = 0; x < UI_W * UI_H; x++) { rgb[x * 3] = out[x] >> 16; rgb[x * 3 + 1] = out[x] >> 8; rgb[x * 3 + 2] = out[x]; }
     stbi_write_png(n, UI_W, UI_H, 3, rgb, UI_W * 3); printf("  shot %s\n", n);
 }
+/* Icons come from strangers: whatever is in the file, reading it must not go wrong. */
+static void damage(const char *name)
+{
+    static uint32_t tile[ICON_W * ICON_H]; volatile int stop = 0; int i, k, n, good = 0; uint8_t *d, *b; Shrinker *s = shrinker_new();
+    FILE *f = fopen(name, "rb"); if (!f) { printf("  cannot open %s\n", name); free(s); return; }
+    fseek(f, 0, SEEK_END); n = ftell(f); rewind(f); d = malloc(n); n = fread(d, 1, n, f); fclose(f); srand(n);
+    for (i = 0; i < 5000; i++) {
+        int m = i % 8 ? n : rand() % (n + 1);
+        b = calloc(1, m + 64); memcpy(b, d, m);              /* ends right after the zero bytes that must follow */
+        for (k = i % 8 && m ? rand() % (i % 7 ? 6 : 200) : 0; k > 0; k--) b[rand() & 1 && m > 200 ? rand() % 200 : rand() % m] = rand() & 1 ? rand() : 255;
+        good += shrink_icon(s, b, m, tile, &stop); free(b);
+    }
+    free(d); free(s); printf("  %s: %d of 5000 damaged copies still gave a picture\n", name, good);
+}
 static void run(double s)
 { int64_t e = now_us() + (int64_t)(s * 1e6); while (now_us() < e) { cur = player_frame(); app_draw(canvas); if (text_pending) { text_pending = 0; app_text_done(ia < na ? answers[ia++] : NULL); } usleep(16000); } }
 int main(int c, char **v)
@@ -79,8 +93,9 @@ int main(int c, char **v)
         if (!strncmp(v[i], "text:", 5)) answers[na++] = v[i] + 5;
         else if (!strncmp(v[i], "wait:", 5)) run(atof(v[i] + 5));
         else if (!strncmp(v[i], "shot:", 5)) { run(.05); shot(v[i] + 5); }
+        else if (!strncmp(v[i], "damage:", 7)) damage(v[i] + 7);
         else if (!strcmp(v[i], "info")) { PlayerInfo p; player_info(&p); printf("  state %d pos %.2f/%.2f shown %d skipped %d fps %.1f [%s] [%s] vq %dk aq %dms loud %.1f msg '%s'\n", p.state, p.pos / 1e6, p.dur / 1e6, p.shown, p.dropped, p.fps, p.video, p.audio, p.vq, p.aq, energy, p.msg); energy = 0; }
         else { const char *k; size_t j; for (k = v[i]; *k; k++) for (j = 0; j < sizeof km / sizeof *km; j++) if (km[j].k == *k) { app_input(km[j].b); run(.04); } }
     }
-    app_shutdown(); run(.2); return 0;
+    app_shutdown(); player_exit(); return 0;
 }

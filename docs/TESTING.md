@@ -28,7 +28,9 @@ built for big-endian powerpc64 Linux.
     test/make-media.sh
     python3 test/provider.py
 
-Then log in at `http://127.0.0.1:8099` as `viewer` with the password `p@ss w&rd`.
+Then log in at `http://127.0.0.1:8099` as `viewer` with the password `p@ss w&rd`. The top of the script
+lists its options, such as a small tidy list for screenshots or 75,000 films and series. Some of its
+channel icons are missing, damaged, huge, slow, or on servers that do not exist.
 `test/update-server.py` stands in for GitHub to test the updater.
 
 ## Scripts
@@ -42,4 +44,5 @@ Then log in at `http://127.0.0.1:8099` as `viewer` with the password `p@ss w&rd`
 | `wait:2.5` | Waits this many seconds |
 | `text:abc` | What the on-screen keyboard will return; in the simulator, `done` then closes it |
 | `shot:a.png` | Saves the screen |
+| `damage:a.png` | PC only: damages a picture in 5,000 ways and lets the icon reader try them all. Use it with `-fsanitize=address,undefined` |
 | `film:da.png` | Simulator only: presses a key (here `d`) and saves the next 12 screens |

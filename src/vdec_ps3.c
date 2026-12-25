@@ -24,7 +24,7 @@ struct VDec {
     u32 h; int mpeg2; void *mem; VDecOut o;
     volatile u32 au_done, pic_out, seq_done, err;       /* written by the decoder's thread only */
     u32 au_sent, pic_taken, errs_seen;
-    Meta meta[64]; int m; int serial; int logged;
+    Meta meta[64]; int m; int logged;
 };
 
 static u32 cb(u32 h, u32 type, u32 data, u32 arg)
@@ -150,7 +150,6 @@ int vdec_decode(VDec *d, const uint8_t *data, int size, int64_t pts, int64_t dts
     au.pts.low = (u32)((u64)pts >> 32); au.pts.hi = (u32)pts;
     au.dts.low = (u32)((u64)dts >> 32); au.dts.hi = (u32)dts;
     au.userdata = d->m;
-    d->serial = serial;
     want = d->au_done + 1;
     while ((r = vdecDecodeAu(d->h, VDEC_DECODER_MODE_NORMAL, &au)) != 0) {
         if ((u32)r != VDEC_ERROR_BUSY || now_us() - t0 > 3000000) { LOG("vdecDecodeAu 0x%x", (unsigned)r); return -1; }

@@ -24,7 +24,7 @@ static int gsel[NTABS], isel[NTABS], epsel, setsel;
 static int *view, nview, cview, view_tab = -1, view_group = -1, view_gen, gen;
 static char notice[320]; static int64_t notice_until;
 static char expiry[32];
-static int opt_anim = 1, opt_update = 1;          /* settings */
+static int opt_anim = 1, opt_update = 1, opt_icons;     /* settings */
 
 /* favourites: stable keys, in the order they were added */
 static char **fav; static int nfav; static int fav_gen;
@@ -34,7 +34,8 @@ static Resume *res; static int nres;
 
 /* playing */
 static int go_in;                              /* enter the section once its list is here */
-static Item play; static int play_kind, fav_kind, play_back, play_idx, play_tab, stats; static int64_t last_save, play_t0;
+static int64_t tab_t0;                         /* when it was chosen */
+static Item play; static int play_kind, play_list, play_back, play_idx, stats; static int64_t last_save, play_t0, epg_due;      /* play_list: the kind of list it is from */
 /* the bar at the bottom while watching: goes away by itself, or at once when asked to */
 #define BAR_TIME 5000000
 static int64_t bar_until, buffering_since; static int bar_off;
@@ -42,10 +43,14 @@ static void bar_show(void) { bar_until = now_us() + BAR_TIME; bar_off = 0; }
 static void bar_hide(void) { bar_until = 0; bar_off = 1; }
 static char epg[900]; static int last_state = -1;
 
-/* worker */
+/* work for a thread; one that is given up ends by itself, without anybody waiting for it */
 enum { JOB_LOGIN = 1, JOB_LOAD, JOB_EPISODES, JOB_EPG };
+typedef struct Job {
+    struct Job *next; Thread *t; int type, kind, icons, ok, status; volatile int done, abort, progress;
+    Source s; Catalog c; char err[320], info[32], arg[128], out[900];
+} Job;
+static Job *job, *given_up;
 static Source sw_from; static int switched; static char sw_err[320];   /* playlist being tried as a login */
-static struct { Thread *t; int type, kind, ok, status; volatile int done, abort, progress; Catalog c; char err[320], info[32], arg[128], out[900]; Source s; } job;
 
 /* ---- files ---- */
 static char *path(const char *n) { static char p[512]; snprintf(p, sizeof p, "%s%s", plat_data_dir, n); return p; }
@@ -69,6 +74,7 @@ static int read_config(const char *file, Source *s)
         else if (!strcmp(l, "allow_untrusted_https")) loose = atoi(v);
         else if (!strcmp(l, "animations")) opt_anim = atoi(v) != 0;
         else if (!strcmp(l, "check_for_updates")) opt_update = atoi(v) != 0;
+        else if (!strcmp(l, "channel_icons")) opt_icons = atoi(v) != 0;
     }
     fclose(f);
     if (!s->type && s->url[0]) s->type = s->user[0] ? SRC_XTREAM : SRC_M3U;
@@ -91,7 +97,7 @@ static void save_config(void)
 {
     FILE *f = save_open("source.txt");
     if (!f) { say("Could not save your settings."); return; }
-    fprintf(f, "type=%s\nurl=%s\nusername=%s\npassword=%s\nallow_untrusted_https=%d\nanimations=%d\ncheck_for_updates=%d\n", src.type == SRC_XTREAM ? "xtream" : src.type == SRC_M3U ? "m3u" : "", src.url, src.user, src.pass, net_insecure, opt_anim, opt_update);
+    fprintf(f, "type=%s\nurl=%s\nusername=%s\npassword=%s\nallow_untrusted_https=%d\nanimations=%d\ncheck_for_updates=%d\nchannel_icons=%d\n", src.type == SRC_XTREAM ? "xtream" : src.type == SRC_M3U ? "m3u" : "", src.url, src.user, src.pass, net_insecure, opt_anim, opt_update, opt_icons);
     save_close(f, "source.txt");
 }
 
@@ -106,28 +112,28 @@ static void load_lists(void)
     }
 }
 
-/* "live:123" for Xtream; the name for playlists, whose addresses may change */
-static void keyof(char *o, size_t n, int kind, const Item *it)
-{
-    static const char *k[] = { "live", "movie", "series" };
-    snprintf(o, n, "%s:%s", k[kind], src.type == SRC_XTREAM && it->id[0] ? it->id : it->name);
-}
+/* A favourite is "live:123" for Xtream; for playlists, whose addresses may change, it holds the name. */
+static const char *const kinds[KIND_COUNT] = { "live", "movie", "series" };
+static const char *keyof(const Item *it) { const char *id = item_id(it); return *id ? id : it->name; }
 
-static unsigned fh(const char *s) { unsigned h = 5381; while (*s) h = h * 33 ^ (unsigned char)*s++; return h; }
-static int *ftab, ftabn; static int ftab_gen = -1;
+static struct { unsigned key; int at; } *ftab; static int ftabn, ftab_gen = -1;      /* finds favourites; at: number + 1 */
 static int is_fav(int kind, const Item *it)
 {
-    char k[600]; int i;
+    unsigned h; int i, k; size_t n;
     if (!nfav) return 0;
     if (ftab_gen != fav_gen) {
         for (ftabn = 64; ftabn < nfav * 3; ftabn *= 2) ;
-        free(ftab); ftab = malloc(ftabn * sizeof *ftab); if (!ftab) return 0;
-        for (i = 0; i < ftabn; i++) ftab[i] = -1;
-        for (i = 0; i < nfav; i++) { unsigned h = fh(fav[i]) & (ftabn - 1); while (ftab[h] >= 0) h = (h + 1) & (ftabn - 1); ftab[h] = i; }
+        free(ftab); ftab = calloc(ftabn, sizeof *ftab); if (!ftab) return 0;
+        for (i = 0; i < nfav; i++) for (k = 0; k < KIND_COUNT; k++) {
+            n = strlen(kinds[k]);
+            if (strncmp(fav[i], kinds[k], n) || fav[i][n] != ':') continue;
+            for (h = text_hash(fav[i] + n + 1) + k; ftab[h & (ftabn - 1)].at; h++) ;
+            ftab[h & (ftabn - 1)].key = text_hash(fav[i] + n + 1) + k; ftab[h & (ftabn - 1)].at = i + 1;
+        }
         ftab_gen = fav_gen;
     }
-    keyof(k, sizeof k, kind, it);
-    { unsigned h = fh(k) & (ftabn - 1); for (; ftab[h] >= 0; h = (h + 1) & (ftabn - 1)) if (!strcmp(fav[ftab[h]], k)) return ftab[h] + 1; }
+    for (h = it->key + kind; (i = ftab[h & (ftabn - 1)].at); h++)
+        if (ftab[h & (ftabn - 1)].key == it->key + kind && (n = strlen(kinds[kind]), !strncmp(fav[i - 1], kinds[kind], n)) && !strcmp(fav[i - 1] + n + 1, keyof(it))) return i;
     return 0;
 }
 
@@ -135,7 +141,7 @@ static void toggle_fav(int kind, const Item *it)
 {
     int i = is_fav(kind, it); FILE *f;
     if (i) { free(fav[i - 1]); memmove(fav + i - 1, fav + i, (nfav - i) * sizeof *fav); nfav--; say("Removed from favourites."); }
-    else { char k[600]; keyof(k, sizeof k, kind, it); fav = realloc(fav, (nfav + 1) * sizeof *fav); fav[nfav++] = strdup(k); say("Added to favourites."); }
+    else { char k[600]; snprintf(k, sizeof k, "%s:%s", kinds[kind], keyof(it)); fav = realloc(fav, (nfav + 1) * sizeof *fav); fav[nfav++] = strdup(k); say("Added to favourites."); }
     fav_gen++; gen++;
     f = save_open("favourites.txt");
     if (!f) { say("Could not save your favourites."); return; }
@@ -143,7 +149,7 @@ static void toggle_fav(int kind, const Item *it)
     save_close(f, "favourites.txt");
 }
 
-static void res_key(char *o, size_t n) { snprintf(o, n, "%s:%s", play_kind == KIND_MOVIE ? "movie" : "episode", src.type == SRC_XTREAM && play.id[0] ? play.id : play.name); }
+static void res_key(char *o, size_t n) { snprintf(o, n, "%s:%s", play_kind == KIND_MOVIE ? "movie" : "episode", keyof(&play)); }
 static int64_t res_get(void) { char k[600]; int i; res_key(k, sizeof k); for (i = 0; i < nres; i++) if (!strcmp(res[i].key, k)) return res[i].pos; return 0; }
 static void res_save(void)
 {
@@ -163,39 +169,49 @@ static void res_save(void)
     last_save = now_us();
 }
 
-static char loaderr[KIND_COUNT][320];
+static char loaderr[KIND_COUNT][320]; static int icons_told, icons_failed;      /* told: the user waits for them */
 /* ---- worker ---- */
 static void job_run(void *a)
 {
-    net_last_status = 0;
-    switch (job.type) {
-    case JOB_LOGIN: job.ok = !xtream_login(&job.s, job.info, sizeof job.info, &job.abort, job.err, sizeof job.err); break;
-    case JOB_LOAD: job.ok = !(job.s.type == SRC_XTREAM ? xtream_load(&job.c, &job.s, job.kind, &job.abort, &job.progress, job.err, sizeof job.err)
-                                                       : load_m3u(&job.c, &job.s, &job.abort, &job.progress, job.err, sizeof job.err)); break;
-    case JOB_EPISODES: job.ok = !xtream_episodes(&job.c, &job.s, job.arg, &job.abort, job.err, sizeof job.err); break;
-    case JOB_EPG: job.ok = !xtream_now_next(&job.s, job.arg, job.out, sizeof job.out, &job.abort); break;
+    Job *j = a;
+    switch (j->type) {
+    case JOB_LOGIN: j->ok = !xtream_login(&j->s, j->info, sizeof j->info, &j->abort, j->err, sizeof j->err); break;
+    case JOB_LOAD: {
+        int64_t t = now_us(); int used, heap;
+        j->ok = !(j->s.type == SRC_XTREAM ? xtream_load(&j->c, &j->s, j->kind, j->icons, &j->abort, &j->progress, j->err, sizeof j->err)
+                                          : load_m3u(&j->c, &j->s, j->icons, &j->abort, &j->progress, &j->status, j->err, sizeof j->err));
+        if (j->ok) { plat_memory(&used, &heap); LOG("%s list: %d entries, %d with an icon, in %.1f s; %d kB of memory used", kinds[j->kind], j->c.nitems, j->c.icons, (now_us() - t) / 1e6, used); }
+        break;
     }
-    job.status = net_last_status;
-    job.done = 1;
+    case JOB_EPISODES: j->ok = !xtream_episodes(&j->c, &j->s, j->arg, &j->abort, j->err, sizeof j->err); break;
+    case JOB_EPG: j->ok = !xtream_now_next(&j->s, j->arg, j->out, sizeof j->out, &j->abort); break;
+    }
+    j->done = 1;
 }
 
-static void job_drop(void) { if (job.t) { job.abort = 1; thread_join(job.t); job.t = NULL; cat_free(&job.c); } }
+static void job_free(Job *j) { cat_free(&j->c); free(j); }        /* its thread has been joined */
+static void job_drop(void) { if (job) { job->abort = 1; job->next = given_up; given_up = job; job = NULL; } }
 static void job_start(int type, int kind, const char *arg)
 {
     job_drop();
-    memset(&job, 0, sizeof job);
-    job.type = type; job.kind = kind; job.s = src; snprintf(job.arg, sizeof job.arg, "%s", arg ? arg : "");
-    job.t = thread_start(job_run, NULL, 0, "worker");
+    job = calloc(1, sizeof *job);
+    if (job) {
+        job->type = type; job->kind = kind; job->icons = opt_icons && kind == KIND_LIVE; job->s = src; snprintf(job->arg, sizeof job->arg, "%s", arg ? arg : "");
+        job->t = thread_start(job_run, job, 0, "worker");
+    }
+    if (!job || !job->t) {
+        free(job); job = NULL; say("Out of memory.");
+        if (type == JOB_LOAD) { snprintf(loaderr[kind], sizeof loaderr[0], "Out of memory."); icons_failed = 1; }      /* do not try again and again */
+    }
     dirty = 1;
 }
 
+/* Loads the list of the section on the screen, unless it is only passed by. */
 static void open_tab_data(void)
 {
-    int k = tab;
-    if (tab > TAB_SERIES || src.type == SRC_NONE || cat[k].loaded || (src.type == SRC_M3U && k)) return;
-    if (job.t && job.type == JOB_LOAD && job.kind == k) return;
-    if (job.t && job.type == JOB_LOGIN) return;
-    job_start(JOB_LOAD, k, NULL);
+    if (scr != SCR_BROWSE || tab > TAB_SERIES || src.type == SRC_NONE || cat[tab].loaded || loaderr[tab][0] || (src.type == SRC_M3U && tab)) return;
+    if (job && (job->type == JOB_LOGIN || (job->type == JOB_LOAD && job->kind == tab))) return;
+    if (now_us() - tab_t0 > 300000 || go_in) job_start(JOB_LOAD, tab, NULL);
 }
 
 static void source_changed(void)
@@ -205,45 +221,71 @@ static void source_changed(void)
     for (i = 0; i < KIND_COUNT; i++) cat_free(&cat[i]);
     cat_free(&eps); gen++;
     for (i = 0; i < KIND_COUNT; i++) loaderr[i][0] = 0;
+    icons_told = icons_failed = 0;
     memset(gsel, 0, sizeof gsel); memset(isel, 0, sizeof isel); expiry[0] = 0;
     scr = SCR_BROWSE; tab = TAB_LIVE; col = 0; go_in = 1;
     if (src.type == SRC_XTREAM) job_start(JOB_LOGIN, 0, NULL); else job_start(JOB_LOAD, 0, NULL);
 }
 
-static void job_poll(void)
+/* What could be done now, if nothing else is going on */
+static void job_next(void)
 {
-    /* favourite films and series can only be shown once their lists are here */
-    if (!job.t && scr == SCR_BROWSE && tab == TAB_FAV && src.type == SRC_XTREAM && cat[0].loaded) {
-        int k, i;
-        for (k = 1; k < KIND_COUNT; k++) if (!cat[k].loaded && !loaderr[k][0])
-            for (i = 0; i < nfav; i++) if (!strncmp(fav[i], k == 1 ? "movie:" : "series:", k == 1 ? 6 : 7)) { job_start(JOB_LOAD, k, NULL); return; }
+    int k, i;
+    if (scr == SCR_PLAY) {
+        if (epg_due && now_us() > epg_due) { epg_due = 0; job_start(JOB_EPG, 0, item_id(&play)); }
+        return;
     }
-    if (!job.t || !job.done) return;
-    thread_join(job.t); job.t = NULL; dirty = 1;
-    if (job.type == JOB_LOGIN) {
+    /* favourites can only be shown once their lists are here */
+    if (scr == SCR_BROWSE && tab == TAB_FAV)
+        for (k = 0; k < (src.type == SRC_XTREAM ? KIND_COUNT : 1); k++) if (!cat[k].loaded && !loaderr[k][0] && (!k || cat[0].loaded))
+            for (i = 0; i < nfav; i++) if (!strncmp(fav[i], kinds[k], strlen(kinds[k]))) { job_start(JOB_LOAD, k, NULL); return; }
+    /* icons were switched on: the list has to be read again for their addresses, but stays usable meanwhile */
+    if (opt_icons && cat[0].loaded && !cat[0].with_icons && !icons_failed) job_start(JOB_LOAD, KIND_LIVE, NULL);
+}
+
+static void job_done(Job *j)
+{
+    if (j->type == JOB_LOGIN) {
         if (switched) {
             switched = 0;
-            if (job.ok) { save_config(); say("Your provider blocks playlist downloads, so CellTV logged in with the same details."); }
-            else { src = sw_from; snprintf(loaderr[0], sizeof loaderr[0], "%.130s The login in your link did not work either: %.150s", sw_err, job.err); return; }
+            if (j->ok) { save_config(); say("Your provider blocks playlist downloads, so CellTV logged in with the same details."); }
+            else { src = sw_from; snprintf(loaderr[0], sizeof loaderr[0], "%.130s The login in your link did not work either: %.150s", sw_err, j->err); return; }
         }
-        if (job.ok) { snprintf(expiry, sizeof expiry, "%s", job.info); loaderr[0][0] = 0; job_start(JOB_LOAD, KIND_LIVE, NULL); }
-        else snprintf(loaderr[0], sizeof loaderr[0], "%s", job.err);
-    } else if (job.type == JOB_LOAD) {
-        Source x;
-        /* the download was refused, but the link holds a login: try that before giving up */
-        if (!job.ok && job.status >= 400 && m3u_to_xtream(&src, &x)) {
-            LOG("playlist refused with error %d, trying the login in the link", job.status);
-            cat_free(&job.c); snprintf(sw_err, sizeof sw_err, "Your provider blocks the playlist download (error %d).", job.status);
+        if (j->ok) { snprintf(expiry, sizeof expiry, "%s", j->info); loaderr[0][0] = 0; job_start(JOB_LOAD, KIND_LIVE, NULL); }
+        else snprintf(loaderr[0], sizeof loaderr[0], "%s", j->err);
+    } else if (j->type == JOB_LOAD) {
+        Source x; Catalog *c = &cat[j->kind];
+        if (c->loaded) {                       /* only the icons were missing */
+            if (!j->ok) { icons_failed = 1; if (icons_told) { char m[300]; snprintf(m, sizeof m, "The icons could not be loaded. %.240s", j->err); say(m); } return; }
+        } else if (!j->ok && j->status >= 400 && m3u_to_xtream(&src, &x)) {
+            /* the download was refused, but the link holds a login: try that before giving up */
+            LOG("playlist refused with error %d, trying the login in the link", j->status);
+            snprintf(sw_err, sizeof sw_err, "Your provider blocks the playlist download (error %d).", j->status);
             sw_from = src; src = x; switched = 1; job_start(JOB_LOGIN, 0, NULL);
             return;
         }
-        cat_free(&cat[job.kind]); cat[job.kind] = job.c; memset(&job.c, 0, sizeof job.c); gen++;
-        snprintf(loaderr[job.kind], sizeof loaderr[0], "%s", job.ok ? "" : job.err);
-        if (go_in && job.ok && job.kind == tab && col == 0 && scr == SCR_BROWSE) col = 1;
-    } else if (job.type == JOB_EPISODES) {
-        if (job.ok) { cat_free(&eps); eps = job.c; memset(&job.c, 0, sizeof job.c); epsel = 0; notice_until = 0; if (scr == SCR_BROWSE) scr = SCR_EPISODES; }
-        else { cat_free(&job.c); say(job.err); }
-    } else if (job.type == JOB_EPG && job.ok) snprintf(epg, sizeof epg, "%s", job.out);
+        cat_free(c); *c = j->c; memset(&j->c, 0, sizeof j->c); gen++;
+        if (gsel[j->kind] > c->ngroups) gsel[j->kind] = 0;
+        if (icons_told && c->with_icons && !c->icons) say("Your provider lists no channel icons.");
+        icons_told = 0;
+        snprintf(loaderr[j->kind], sizeof loaderr[0], "%s", j->ok ? "" : j->err[0] ? j->err : "The list could not be loaded.");
+        if (go_in && j->ok && j->kind == tab && col == 0 && scr == SCR_BROWSE) col = 1;
+    } else if (j->type == JOB_EPISODES) {
+        if (j->ok) { cat_free(&eps); eps = j->c; memset(&j->c, 0, sizeof j->c); epsel = 0; notice_until = 0; if (scr == SCR_BROWSE) scr = SCR_EPISODES; }
+        else say(j->err);
+    } else if (j->type == JOB_EPG && j->ok) snprintf(epg, sizeof epg, "%s", j->out);
+}
+
+static void job_poll(void)
+{
+    Job **p = &given_up, *j;
+    while ((j = *p)) if (j->done) { *p = j->next; thread_join(j->t); job_free(j); } else p = &j->next;
+    open_tab_data();
+    if (!job) job_next();
+    if (!job || !job->done) return;
+    j = job; job = NULL; dirty = 1;
+    thread_join(j->t);                             /* before looking at anything it wrote */
+    job_done(j); job_free(j);
 }
 
 /* ---- lists ---- */
@@ -284,12 +326,17 @@ static int is_file(const char *u)
 
 static void start_play(const Item *it, int kind, int back)
 {
-    play = *it; fav_kind = kind;
-    if (kind == KIND_LIVE && is_file(it->url)) kind = KIND_MOVIE;
+    static char url[4096];
+    job_drop();                                    /* the stream comes first */
+    if (it != &play) play = *it;
+    item_address(&src, kind, it, url, sizeof url);
+    play_list = kind;
+    if (kind == KIND_LIVE && is_file(url)) kind = KIND_MOVIE;
     play_kind = kind; play_back = back; scr = SCR_PLAY; epg[0] = 0; last_state = -1;
     bar_show(); buffering_since = 0; last_save = play_t0 = now_us();
-    player_play(it->url, kind == KIND_LIVE, kind == KIND_LIVE ? 0 : res_get());
-    if (kind == KIND_LIVE && src.type == SRC_XTREAM && it->id[0]) job_start(JOB_EPG, 0, it->id);
+    icons_pause(1);
+    player_play(url, kind == KIND_LIVE, kind == KIND_LIVE ? 0 : res_get());
+    epg_due = kind == KIND_LIVE && *item_id(it) ? play_t0 + 700000 : 0;       /* not for every channel that is only passed by */
     dirty = 1;
 }
 
@@ -298,8 +345,8 @@ static void activate(int n)
     int k; Item *it;
     if (n < 0 || n >= nview) return;
     it = vitem(n, &k);
-    if (k == KIND_SERIES) { char m[320]; snprintf(m, sizeof m, "Loading %.250s…", it->name); say(m); job_start(JOB_EPISODES, 0, it->id); return; }
-    play_idx = n; play_tab = tab; start_play(it, k, SCR_BROWSE);
+    if (k == KIND_SERIES) { char m[320]; snprintf(m, sizeof m, "Loading %.250s…", it->name); say(m); job_start(JOB_EPISODES, 0, item_id(it)); return; }
+    play_idx = n; start_play(it, k, SCR_BROWSE);
 }
 
 static void zap(int d)
@@ -311,7 +358,7 @@ static void zap(int d)
     isel[tab] = n; activate(n);
 }
 
-static void stop_play(void) { res_save(); player_stop(); scr = play_back; dirty = 1; }
+static void stop_play(void) { res_save(); player_stop(); icons_pause(0); scr = play_back; dirty = 1; }
 
 /* ---- settings / setup ---- */
 static int form;                                /* 1 xtream, 2 m3u */
@@ -364,7 +411,7 @@ static void usb_import(void)
     say("No celltv.txt or playlist.m3u found on a USB drive.");
 }
 
-enum { S_XTREAM, S_M3U, S_USB, S_RELOAD, S_ANIM, S_UPDATE, S_AUTO, S_CERT, NSET };
+enum { S_XTREAM, S_M3U, S_USB, S_RELOAD, S_ICONS, S_ANIM, S_UPDATE, S_AUTO, S_CERT, NSET };
 static int nset(void) { return src.type ? NSET : S_USB + 1; }
 static const char *setname(int i, char *right, size_t rsz)
 {
@@ -375,6 +422,7 @@ static const char *setname(int i, char *right, size_t rsz)
     case S_M3U: return "Enter a playlist address (M3U)";
     case S_USB: return "Import from a USB drive";
     case S_RELOAD: return "Reload channels";
+    case S_ICONS: snprintf(right, rsz, "%s", opt_icons ? "On" : "Off"); return "Channel icons";
     case S_ANIM: snprintf(right, rsz, "%s", opt_anim ? "On" : "Off"); return "Animations";
     case S_AUTO: snprintf(right, rsz, "%s", opt_update ? "On" : "Off"); return "Look for updates at start";
     case S_CERT: snprintf(right, rsz, "%s", net_insecure ? "On" : "Off"); return "Allow untrusted HTTPS certificates";
@@ -387,6 +435,7 @@ static const char *setname(int i, char *right, size_t rsz)
     return "Check for updates";
 }
 static int up_asked;                            /* the user pressed the button, so report the result */
+static int64_t up_due;                          /* when to look for updates by itself, or 0 */
 static void setact(int i)
 {
     UpdateInfo u;
@@ -395,12 +444,16 @@ static void setact(int i)
     case S_XTREAM: form = 1; fstep = 0; if (src.type != SRC_XTREAM) memset(&draft, 0, sizeof draft); form_next(); break;
     case S_M3U: form = 2; form_next(); break;
     case S_USB: usb_import(); break;
-    case S_RELOAD: source_changed(); break;
+    case S_RELOAD: icons_refresh(); source_changed(); break;
     case S_ANIM: opt_anim = !opt_anim; save_config(); break;
+    case S_ICONS:
+        opt_icons = !opt_icons; icons_told = icons_failed = 0; save_config();
+        if (opt_icons && cat[0].loaded && !cat[0].with_icons) { icons_told = 1; say("Getting the icons for your channels."); }
+        break;
     case S_AUTO: opt_update = !opt_update; save_config(); break;
     case S_CERT: net_insecure = !net_insecure; save_config(); break;
     case S_UPDATE:
-        update_info(&u); up_asked = 1;
+        update_info(&u); up_asked = 1; up_due = 0;
         if (u.state == UP_DONE) app_quit = 1;
         else if (u.state == UP_AVAILABLE) update_install();
         else if (u.state != UP_LOADING && u.state != UP_CHECKING) update_check();
@@ -412,6 +465,8 @@ static void setact(int i)
 static void update_poll(void)
 {
     static int last = UP_NONE, told; UpdateInfo u; char m[300];
+    /* the channel list comes first: loading both at once would take longer */
+    if (up_due && now_us() > up_due && !job && scr != SCR_PLAY) { up_due = 0; if (opt_update) update_check(); }
     update_info(&u);
     if (u.state != last || u.state == UP_LOADING) { static int pct; if (u.state != last || u.percent != pct) dirty = 1; pct = u.percent; }
     if (scr == SCR_PLAY) return;
@@ -442,13 +497,13 @@ void app_input(unsigned k)
         if ((k & K_TRI) || (play_kind == KIND_LIVE && (k & K_OK) && p.state != PL_ERROR)) { if (shown) bar_hide(); else bar_show(); return; }
         bar_show();
         if (k & K_SELECT) stats = !stats;
-        if ((k & K_SQUARE) && play_back == SCR_BROWSE) toggle_fav(fav_kind, &play);
+        if ((k & K_SQUARE) && play_back == SCR_BROWSE) toggle_fav(play_list, &play);
         if (play_kind == KIND_LIVE) {
             if (k & (K_UP | K_R1)) zap(-1); else if (k & (K_DOWN | K_L1)) zap(1);
-            else if (k & K_OK) start_play(&play, play_kind, play_back);      /* after an error */
+            else if (k & K_OK) start_play(&play, play_list, play_back);      /* after an error */
             return;
         }
-        if (k & (K_OK | K_START)) { if (p.state == PL_ERROR) start_play(&play, play_kind, play_back); else if (p.state == PL_ENDED) stop_play(); else player_pause(!p.paused); }
+        if (k & (K_OK | K_START)) { if (p.state == PL_ERROR) start_play(&play, play_list, play_back); else if (p.state == PL_ENDED) stop_play(); else player_pause(!p.paused); }
         seek = k & K_LEFT ? -10 : k & K_RIGHT ? 30 : k & K_L1 ? -300 : k & K_R1 ? 300 : 0;
         if (seek && p.seekable) player_seek(p.pos + seek * 1000000LL);
         else if (seek) say("You cannot skip within this file.");
@@ -474,15 +529,14 @@ void app_input(unsigned k)
     if (k & K_LEFT) { if (col == 2 && tab == TAB_FAV) col = 0; else if (col) col--; }
     if (k & K_RIGHT) { if (tab == TAB_SETTINGS) col = 1; else if (tab == TAB_FAV) col = nview ? 2 : 0; else if (col < 2 && cat[tab].nitems) col++; }
     if (k & K_BACK) { if (col) col = col == 2 && tab == TAB_FAV ? 0 : col - 1; }
-    if (k & (K_L2 | K_R2)) { tab = wrapi(tab, k & K_R2 ? 1 : -1, NTABS); col = 0; }
+    if (k & (K_L2 | K_R2)) { tab = wrapi(tab, k & K_R2 ? 1 : -1, NTABS); tab_t0 = now_us(); col = 0; }
     if (col == 0) {
-        if (d) tab = wrapi(tab, d, NTABS);
-        if (d || (k & (K_L2 | K_R2))) open_tab_data();
+        if (d) { tab = wrapi(tab, d, NTABS); tab_t0 = now_us(); }
         else if (k & K_OK) {
             if (tab == TAB_SETTINGS) col = 1;
             else if (tab == TAB_FAV) col = nview ? 2 : 0;
             else if (cat[tab].nitems) col = 1;
-            else if (!job.t && src.type) { loaderr[tab][0] = 0; if (tab == 0) source_changed(); else open_tab_data(); }
+            else if (!job && src.type) { if (tab == 0) source_changed(); loaderr[tab][0] = 0; }
         }
     } else if (tab == TAB_SETTINGS) {
         if (d) setsel = wrapi(setsel, d, nset());
@@ -510,6 +564,7 @@ void app_input(unsigned k)
 #define ROWS 12
 static float dt;                              /* seconds since the last picture */
 static int moving;                            /* something still moves: draw again next time */
+static int fading;                            /* an icon appears: the same, but without hurry */
 static int64_t now_t;
 
 static float ease_out(float t) { if (t >= 1 || !opt_anim) return 1; if (t < 0) t = 0; t = 1 - t; return 1 - t * t * t; }
@@ -522,24 +577,30 @@ static void glide(float *v, float to, float tau, float snap)
     *v += d * (1 - expf(-dt / tau)); moving = 1;
 }
 
-/* a list with a highlight that slides and rows that scroll */
-typedef struct { float pos, scroll, focus; int ready; } List;
-static List l_tab, l_group, l_item, l_set, l_ep;
-typedef const char *(*RowFn)(int i, char *right, size_t rsz, int *star);
-
-static int first_row(int sel, int n) { int f = sel - ROWS / 2; if (f > n - ROWS) f = n - ROWS; return f < 0 ? 0 : f; }
-static void one_row(int x, int y, int w, RowFn fn, int i, uint32_t text, uint32_t dim, uint32_t mark)
+/* the place of an icon, and the icon as soon as it is there */
+static void draw_icon(int x, int y, const IconView *v)
 {
-    char right[96] = ""; int star = 0, rw = 0, tx = x + 16; const char *s = fn(i, right, sizeof right, &star);
-    if (right[0]) { rw = ui_text_w(18, right) + 12; ui_text(x + w - rw - 4, y + 13, 18, dim, right, 0); }
-    if (star) { ui_text(tx, y + 10, 22, mark, "\xE2\x98\x85", 0); tx += 28; }
-    ui_text(tx, y + 10, 23, text, s, x + w - tx - rw - 12);
+    static uint32_t blank[ICON_W * ICON_H]; float a = v->pix ? opt_anim ? (now_t - v->at) / 160000.f : 1 : 0;
+    if (!blank[0]) blank_icon(blank);
+    if (a < 1) ui_image(x, y, ICON_W, ICON_H, blank, 1);
+    if (!v->pix) return;
+    if (a < 1) fading = 1;
+    ui_image(x, y, ICON_W, ICON_H, v->pix, a);
 }
 
-static void draw_list(List *l, int x, int y, int w, int n, int sel, int focus, RowFn fn)
+/* a list with a highlight that slides and rows that scroll */
+typedef struct { float pos, scroll, focus; int ready, sel, up; } List;      /* up: the last step went up */
+static List l_tab, l_group, l_item, l_set, l_ep;
+typedef struct { const char *text; char right[40]; int star; } Row;
+typedef void (*RowFn)(int i, Row *r);
+typedef const char *(*IconFn)(int i);          /* address of a row's icon */
+
+static int first_row(int sel, int n) { int f = sel - ROWS / 2; if (f > n - ROWS) f = n - ROWS; return f < 0 ? 0 : f; }
+static void move_list(List *l, int n, int sel, int focus)
 {
-    int sc, hy, i, h = ROWS * ROW, top, bot, first = first_row(sel, n); float d;
-    if (!l->ready) { l->pos = sel; l->scroll = first; l->focus = focus; l->ready = 1; }
+    int first = first_row(sel, n); float d;
+    if (!l->ready) { l->pos = l->sel = sel; l->scroll = first; l->focus = focus; l->up = 0; l->ready = 1; }
+    if (sel != l->sel) { l->up = sel < l->sel; l->sel = sel; }
     d = sel - l->pos;
     if (fabsf(d) > ROWS * 1.5f) {              /* far away: arrive from two rows off instead of racing past thousands */
         l->pos = sel - (d > 0 ? 2 : -2); l->scroll = first - (d > 0 ? 2 : -2);
@@ -547,16 +608,38 @@ static void draw_list(List *l, int x, int y, int w, int n, int sel, int focus, R
         if (l->scroll < 0) l->scroll = 0;
     }
     glide(&l->pos, sel, .045f, .01f); glide(&l->scroll, first, .06f, .01f); glide(&l->focus, focus, .05f, .02f);
-    sc = (int)(l->scroll * ROW + .5f); hy = y + (int)(l->pos * ROW + .5f) - sc + 2;
+}
+
+static void draw_row(int x, int y, int w, const Row *r, const IconView *v, uint32_t text, uint32_t dim, uint32_t mark)
+{
+    int rw = 0, tx = x + 16;
+    if (v) { draw_icon(x + 8, y + (ROW - ICON_H) / 2, v); tx += ICON_W + 4; }
+    if (r->right[0]) { rw = ui_text_w(18, r->right) + 12; ui_text(x + w - rw - 4, y + 13, 18, dim, r->right, 0); }
+    if (r->star) { ui_text(tx, y + 10, 22, mark, "\xE2\x98\x85", 0); tx += 28; }
+    ui_text(tx, y + 10, 23, text, r->text, x + w - tx - rw - 12);
+}
+
+static void draw_list(List *l, int x, int y, int w, int n, int sel, int focus, RowFn fn, IconFn icon)
+{
+    Row row[ROWS + 1]; IconView view[ROWS + 1]; int sc, hy, top, bot, i, first, m, h = ROWS * ROW;
+    move_list(l, n, sel, focus);
+    sc = (int)(l->scroll * ROW + .5f); hy = y + (int)(l->pos * ROW + .5f) - sc + 2; first = sc / ROW;
+    for (m = 0; first + m < n && (first + m) * ROW - sc < h; m++) { row[m].right[0] = 0; row[m].star = 0; fn(first + m, &row[m]); }
+    if (icon) {
+        const char *url[ICONS_MAX]; int k, all = m;
+        for (i = 0; i < m; i++) url[i] = icon(first + i);
+        for (k = 0; k < ROWS && all < ICONS_MAX; k++) { i = l->up ? first - 1 - k : first + m + k; if (i >= 0 && i < n) url[all++] = icon(i); }      /* the ones that come next */
+        icons_view(url, all, m, view);
+    }
     ui_clip(x, y, w, h);
-    for (i = sc / ROW; i < n && i * ROW - sc < h; i++) one_row(x, y + i * ROW - sc, w, fn, i, C_TEXT, C_DIM, C_ACCENT);
+    for (i = 0; i < m; i++) { int ry = y + (first + i) * ROW - sc; if (ry + 2 != hy) draw_row(x, ry, w, &row[i], icon ? &view[i] : NULL, C_TEXT, C_DIM, C_ACCENT); }
     /* the highlight covers the rows, then their text again in dark, only inside it */
     ui_round(x, hy, w, ROW - 4, 8, ui_mix(C_PANEL, C_ACCENT, l->focus));
     top = hy < y ? y : hy; bot = hy + ROW - 4 > y + h ? y + h : hy + ROW - 4;
     if (bot > top) {
         uint32_t c = ui_mix(C_TEXT, C_BG, l->focus), c2 = ui_mix(C_DIM, C_BG, l->focus), c3 = ui_mix(C_ACCENT, C_BG, l->focus);
         ui_clip(x, top, w, bot - top);
-        for (i = (hy - y + sc) / ROW; i < n && i * ROW - sc + y < bot; i++) if (i >= 0) one_row(x, y + i * ROW - sc, w, fn, i, c, c2, c3);
+        for (i = 0; i < m; i++) { int ry = y + (first + i) * ROW - sc; if (ry < bot && ry + ROW > top) draw_row(x, ry, w, &row[i], icon ? &view[i] : NULL, c, c2, c3); }
     }
     ui_noclip();
     if (n > ROWS) {
@@ -595,27 +678,27 @@ static int para(int cx, int y, int w, int size, uint32_t c, const char *s)
 static int spinning;
 static void spinner(int cx, int cy, int r) { if (opt_anim) { ui_spinner(cx, cy, r, C_ACCENT, (now_t % 900000) / 900000.f); spinning = 1; } }
 
-static const char *row_set(int i, char *right, size_t rsz, int *star) { return setname(i, right, rsz); }
-static const char *row_tab(int i, char *right, size_t rsz, int *star) { return tabname[i]; }
-static const char *row_group(int i, char *right, size_t rsz, int *star)
+static void row_set(int i, Row *r) { r->text = setname(i, r->right, sizeof r->right); }
+static void row_tab(int i, Row *r) { r->text = tabname[i]; }
+static void row_group(int i, Row *r)
 {
-    snprintf(right, rsz, "%d", i ? cat[tab].groups[i - 1].count : cat[tab].nitems);
-    return i ? cat[tab].groups[i - 1].name : "All";
+    const Catalog *c = &cat[tab];
+    snprintf(r->right, sizeof r->right, "%d", i ? c->groups[i - 1].count : c->nitems); r->text = i ? c->groups[i - 1].name : "All";
 }
-static const char *row_item(int i, char *right, size_t rsz, int *star)
+static void row_item(int i, Row *r)
 {
-    int k; Item *it = vitem(i, &k);
-    if (k == KIND_LIVE && it->number > 0) snprintf(right, rsz, "%d", it->number);
-    *star = tab != TAB_FAV && is_fav(k, it);
-    return it->name;
+    int k; const Item *it = vitem(i, &k);
+    if (k == KIND_LIVE && it->number > 0) snprintf(r->right, sizeof r->right, "%d", it->number);
+    r->star = tab != TAB_FAV && is_fav(k, it); r->text = it->name;
 }
-static const char *row_ep(int i, char *right, size_t rsz, int *star) { snprintf(right, rsz, "%s", eps.groups[eps.items[i].group].name); return eps.items[i].name; }
+static void row_ep(int i, Row *r) { const Item *it = &eps.items[i]; snprintf(r->right, sizeof r->right, "%s", eps.groups[it->group].name); r->text = it->name; }
+static const char *icon_item(int i) { return vitem(i, NULL)->icon; }
 
 static void draw_setup(void)
 {
     ui_text(340, 110, 54, C_ACCENT, APP_NAME, 0);
     ui_text(340, 180, 24, C_TEXT, "Add your TV provider or playlist to begin.", 0);
-    draw_list(&l_set, 324, 240, 620, nset(), setsel, 1, row_set);
+    draw_list(&l_set, 324, 240, 620, nset(), setsel, 1, row_set, NULL);
     ui_text(340, 420, 20, C_DIM, "Typing long addresses is slow on a controller. Instead, put a file named", 0);
     ui_text(340, 448, 20, C_DIM, "celltv.txt or playlist.m3u on a USB drive and choose Import.", 0);
     hint(I_UPDOWN "Move     " I_CROSS "Select");
@@ -628,13 +711,13 @@ static void draw_browse(void)
     if (tab != last_tab) { last_tab = tab; last_group = gsel[tab]; content_t0 = now_t; l_group.ready = l_item.ready = l_set.ready = 0; }
     else if (gsel[tab] != last_group) { last_group = gsel[tab]; items_t0 = now_t; l_item.ready = 0; }
     ui_text(64, 34, 34, C_ACCENT, APP_NAME, 0);
-    draw_list(&l_tab, 48, y0, 190, NTABS, tab, col == 0, row_tab);
+    draw_list(&l_tab, 48, y0, 190, NTABS, tab, col == 0, row_tab, NULL);
     a = since(content_t0, 200);                    /* a new section fades in and rises a little */
     fx(a); y0 += (int)((1 - a) * 14);
     ui_text(tab == TAB_SETTINGS ? 286 : 278, 44, 26, C_TEXT, tabname[tab], 0);
     if (tab == TAB_SETTINGS) {
         int y = y0 + NSET * ROW + 18;
-        draw_list(&l_set, 270, y0, 640, nset(), setsel, col == 1, row_set);
+        draw_list(&l_set, 270, y0, 640, nset(), setsel, col == 1, row_set, NULL);
         ui_text(286, y, 20, C_DIM, src.type == SRC_XTREAM ? "Connected with Xtream Codes" : src.type == SRC_M3U ? "Using a playlist" : "", 0);
         if (src.type && src.url[0] == 'h') { const char *h = strstr(src.url, "://"); char b[128]; snprintf(b, sizeof b, "%.*s", h ? (int)strcspn(h + 3, "/") : 0, h ? h + 3 : ""); ui_text(286, y + 27, 20, C_DIM, strrchr(b, '@') ? strrchr(b, '@') + 1 : b, 700); }
         if (expiry[0] && atol(expiry) > 0) { time_t e = atol(expiry); struct tm *x = gmtime(&e); strftime(t, sizeof t, "Subscription ends %d %b %Y", x); ui_text(286, y + 54, 20, C_DIM, t, 0); }
@@ -643,22 +726,22 @@ static void draw_browse(void)
         hint(I_CROSS "Select     " I_CIRCLE "Back");
         return;
     }
-    if (tab != TAB_FAV && cat[tab].nitems) draw_list(&l_group, 262, y0, 330, cat[tab].ngroups + 1, gsel[tab], col == 1, row_group);
+    if (tab != TAB_FAV && cat[tab].nitems) draw_list(&l_group, 262, y0, 330, cat[tab].ngroups + 1, gsel[tab], col == 1, row_group, NULL);
     if (nview) {
         int x = tab == TAB_FAV ? 262 : 618;
         fx(a * (.3f + .7f * since(items_t0, 150)));
-        draw_list(&l_item, x, y0, UI_W - 58 - x, nview, isel[tab], col == 2, row_item);
+        draw_list(&l_item, x, y0, UI_W - 58 - x, nview, isel[tab], col == 2, row_item, opt_icons && cat[0].icons && tab != TAB_MOVIE && tab != TAB_SERIES ? icon_item : NULL);
         fx(a);
     } else {
-        int busy = job.t && (job.type == JOB_LOGIN || (job.type == JOB_LOAD && job.kind == tab)); const char *m = ""; char b[80];
-        n = tab < TAB_FAV ? tab : 0;
-        if (tab < TAB_FAV && busy) { if (job.type == JOB_LOGIN) m = "Connecting…"; else if (job.progress) { snprintf(b, sizeof b, "Loading… %d", job.progress); m = b; } else m = "Loading…"; spinner(760, 280, 24); }
-        else if (tab < TAB_FAV && loaderr[n][0]) m = loaderr[n];
-        else if (tab == TAB_FAV) m = "No favourites yet. Press " I_SQUARE "on a channel to add it.";
+        int lists = tab < TAB_FAV, busy = job && (job->type == JOB_LOGIN || (job->type == JOB_LOAD && (lists ? job->kind == tab : nfav && !cat[job->kind].loaded))); const char *m; char b[80];
+        n = lists ? tab : 0;
+        if (busy) { if (job->type == JOB_LOGIN) m = "Connecting…"; else if (job->progress) { snprintf(b, sizeof b, "Loading… %d", job->progress); m = b; } else m = "Loading…"; spinner(760, 280, 24); }
+        else if (lists && loaderr[n][0]) m = loaderr[n];
+        else if (!lists) m = "No favourites yet. Press " I_SQUARE "on a channel to add it.";
         else if (src.type == SRC_M3U && tab) m = "Playlists put everything under Live TV. Movies and series need an Xtream Codes login.";
-        else m = cat[tab].loaded ? "Your provider lists nothing here." : "Press " I_CROSS "to load.";
-        i = para(760, 330, 700, 25, !busy && tab < TAB_FAV && loaderr[n][0] ? C_ERROR : C_DIM, m);
-        if (tab < TAB_FAV && !busy && loaderr[n][0]) para(760, i + 10, 700, 20, C_DIM, "Press " I_CROSS "to try again, or change the login under Settings.");
+        else m = cat[tab].loaded ? "Your provider lists nothing here." : "";
+        i = para(760, 330, 700, 25, !busy && lists && loaderr[n][0] ? C_ERROR : C_DIM, m);
+        if (lists && !busy && loaderr[n][0]) para(760, i + 10, 700, 20, C_DIM, "Press " I_CROSS "to try again, or change the login under Settings.");
     }
     fx(1);
     hint(col == 2 ? I_CROSS "Play     " I_SQUARE "Favourite     " I_L1 I_R1 "Page     " I_CIRCLE "Back"
@@ -668,7 +751,7 @@ static void draw_browse(void)
 static void draw_episodes(void)
 {
     ui_text(80, 40, 28, C_ACCENT, "Episodes", 0);
-    draw_list(&l_ep, 64, 96, UI_W - 140, eps.nitems, epsel, 1, row_ep);
+    draw_list(&l_ep, 64, 96, UI_W - 140, eps.nitems, epsel, 1, row_ep, NULL);
     hint(I_CROSS "Play     " I_L1 I_R1 "Page     " I_CIRCLE "Back");
 }
 
@@ -678,7 +761,7 @@ static void hms(char *o, size_t n, int64_t us) { int s = us / 1000000; if (s >= 
 static void draw_play(const PlayerInfo *p, int whole)
 {
     char t[320]; const char *st = p->state == PL_OPENING ? "Connecting…" : p->state == PL_ENDED ? "The end" : p->paused ? "Paused" : p->state == PL_BUFFERING ? "Loading…" : "";
-    float a;
+    float a; int x = 64; IconView v;
     if (whole) {
         ui_offset(0, 0);
         if (p->state == PL_ERROR) { int y = para(640, 240, 860, 27, C_ERROR, p->msg); para(640, y + 18, 860, 21, C_DIM, play_kind == KIND_LIVE ? I_CROSS "Try again     " I_UPDOWN "Other channel     " I_CIRCLE "Back" : I_CROSS "Try again     " I_CIRCLE "Back"); }
@@ -689,7 +772,9 @@ static void draw_play(const PlayerInfo *p, int whole)
     ui_alpha(1);
     ui_fill(0, STRIP, UI_W, UI_H - STRIP, C_SURFACE); ui_fill(0, STRIP, UI_W, 2, C_ACCDIM);
     a = since(play_t0, 220); ui_alpha(a);          /* a new channel's name fades in */
-    ui_text(64, STRIP + 20, 30, C_TEXT, play.name, 900);
+    icons_view(&play.icon, 1, 1, &v);
+    if (opt_icons && v.known) { draw_icon(x, STRIP + 21, &v); x += ICON_W + 16; }
+    ui_text(x, STRIP + 20, 30, C_TEXT, play.name, 964 - x);
     ui_alpha(1);
     ui_text(UI_W - 64 - ui_text_w(22, st), STRIP + 26, 22, C_ACCENT, st, 0);
     if (now_t < notice_until) ui_text(64, STRIP + 64, 20, C_TEXT, notice, UI_W - 128);
@@ -724,12 +809,14 @@ static struct { double sum; float avg, max; int n; } cost;
 
 int app_draw(uint32_t *pix)
 {
-    static int64_t tick, last; static int was, drawn_scr = -1; PlayerInfo p; int64_t t = now_us(), t2; float f;
+    static int64_t tick, last, tidied; static int was, fresh, drawn_scr = -1; PlayerInfo p; int64_t t = now_us(), t2; float f;
     int bar = 0;
     now_t = t;
     dt = last ? (t - last) / 1e6f : 0; last = t;
     if (dt > .05f) dt = .05f;
     job_poll(); update_poll();
+    if (icons_poll(opt_icons)) fresh = 1;
+    if (t - tidied > 1000000) { http_tidy(0); tidied = t; }
     if (scr == SCR_PLAY) {
         int v; float to;
         player_info(&p);
@@ -746,14 +833,14 @@ int app_draw(uint32_t *pix)
         else if (bar_v < to) { bar_v += dt / .22f; if (bar_v > 1) bar_v = 1; }
         else if (bar_v > to) { bar_v -= dt / .25f; if (bar_v < 0) bar_v = 0; }
         if (t - tick > 500000 && (bar || !v)) dirty = 1;
-        if (v && !bar) { was = t < notice_until; if (!dirty || bar_v <= 0) { dirty = 0; moving = 0; } }        /* nothing of it can be seen */
+        if (v && !bar) { was = t < notice_until; if (!dirty || bar_v <= 0) dirty = moving = fading = fresh = 0; }        /* nothing of it can be seen */
     } else if (video_on_screen) { video_on_screen = 0; dirty = 1; }
-    if (job.t && scr != SCR_PLAY && t - tick > 300000) dirty = 1;
+    if (job && scr != SCR_PLAY && t - tick > 300000) dirty = 1;
     if ((t < notice_until) != was) { was = t < notice_until; notice_t0 = t; dirty = 1; }
     if (moving && t - tick > (cost.avg > 11 ? 30000 : 0)) dirty = 1;       /* a slow console gets half as many steps */
-    if (spinning && t - tick > 32000) dirty = 1;
+    if ((spinning || fading || fresh) && t - tick > 32000) dirty = 1;
     if (!dirty) return 0;
-    dirty = moving = spinning = 0; tick = t;
+    dirty = moving = spinning = fading = fresh = 0; tick = t;
     if (scr != drawn_scr) {
         scr_dir = scr == SCR_EPISODES ? 1 : drawn_scr == SCR_EPISODES && scr == SCR_BROWSE ? -1 : 0;
         l_ep.ready = 0; drawn_scr = scr; scr_t0 = t;
@@ -777,12 +864,16 @@ void app_init(void)
 {
     ui_init(); load_lists();
     if (read_config(path("source.txt"), &src)) source_changed(); else { memset(&src, 0, sizeof src); scr = SCR_SETUP; }
-    if (opt_update) update_check();
+    up_due = now_us() + 3000000;
 }
 
 void app_shutdown(void)
 {
+    int i; Job *j;
     if (scr == SCR_PLAY) stop_play();
-    job_drop(); update_stop();
+    job_drop(); update_stop(); icons_stop();
+    /* a thread can be stuck looking up a name: that is not worth waiting for */
+    for (i = 0; i < 200 && (j = given_up); ) if (j->done) { given_up = j->next; thread_join(j->t); job_free(j); } else { sleep_us(10000); i++; }
+    http_tidy(1);
     if (cost.n) LOG("drawing: %d times, %.1f ms on average, %.1f ms at most", cost.n, cost.sum / cost.n, cost.max);
 }

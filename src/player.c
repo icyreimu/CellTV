@@ -13,7 +13,6 @@
 #include "libavcodec/avcodec.h"
 #include "libavcodec/bsf.h"
 #include "libavutil/channel_layout.h"
-#include "libavutil/opt.h"
 #include "libavutil/mem.h"
 #include "celltv.h"
 
@@ -33,7 +32,7 @@ static struct {
     /* request */
     char spec[4096]; int live, pending; int64_t start;
     volatile int abort;                   /* ends the current session */
-    volatile int quit;
+    volatile int quit, gone;              /* the program ends; the session thread has ended */
     /* session */
     int active, state; char msg[256];
     int has_a, has_v, eof, serial, seekable;
@@ -42,7 +41,7 @@ static struct {
     Queue a, v;
     int64_t t0, dur;                      /* start time and length of the stream */
     int64_t seek; int seek_req;
-    char headers[1024];
+    char headers[1024]; int pieces;
     AVCodecContext *actx; VDec *vd; AVBSFContext *bsf; int mpeg2;
     char vinfo[96], ainfo[96];
     /* sound */
@@ -55,15 +54,15 @@ static struct {
     int64_t last_shown; int shown, dropped; int64_t fps_t; int fps_n; float fps;
 } P;
 
-volatile int *player_abort_flag(void) { return &P.abort; }
-
 /* ---- FFmpeg's network, see libavformat/celltvproto.c ---- */
 int celltv_net_aborted(void) { return P.abort; }
 static char g_neterr[256];
 void *celltv_net_open(const char *url, int64_t off, int64_t end, int64_t *size, int *seekable, int *status)
 {
-    Http *h = http_open(url, P.headers, off, end, &P.abort, g_neterr, sizeof g_neterr);
-    *status = h ? http_status(h) : net_last_status;
+    /* a channel sent in short pieces (HLS) asks the same server again every few seconds */
+    size_t n = strcspn(url, "?#"); Http *h;
+    if (n > 5 && !strncasecmp(url + n - 5, ".m3u8", 5)) P.pieces = 1;
+    h = http_open(url, P.headers, off, end, P.pieces ? HTTP_KEEP : 0, &P.abort, status, g_neterr, sizeof g_neterr);
     if (h) { *size = http_size(h); *seekable = http_seekable(h); }
     else LOG("open failed: %s", g_neterr);
     return h;
@@ -453,7 +452,7 @@ static void pick_variant(char *url, size_t usz)
     size_t pl = strcspn(url, "?#");
     if (pl < 5 || strncasecmp(url + pl - 5, ".m3u8", 5)) return;
     b = malloc(131072); if (!b) return;
-    h = http_open(url, P.headers, 0, 0, &P.abort, err, sizeof err);
+    h = http_open(url, P.headers, 0, 0, HTTP_KEEP, &P.abort, NULL, err, sizeof err);
     if (!h) { free(b); return; }
     while (n < 131071 && (r = http_read(h, b + n, 131071 - n)) > 0) n += r;
     b[n] = 0;
@@ -478,6 +477,17 @@ static void pick_variant(char *url, size_t usz)
 }
 
 static int interrupted(void *x) { return P.abort; }
+
+/* A copy that may be freed on another thread. FFmpeg takes some packets from stores of buffers, and is built
+ * without threads, so nothing protects those stores: such a buffer has to go back on the thread it came to. */
+static AVPacket *own_copy(const AVPacket *p)
+{
+    AVPacket *o = av_packet_alloc();
+    if (!o) return NULL;
+    if (av_new_packet(o, p->size) < 0 || av_packet_copy_props(o, p) < 0) { av_packet_free(&o); return NULL; }
+    memcpy(o->data, p->data, p->size);
+    return o;
+}
 
 static AVFormatContext *open_input(const char *url, char *err, size_t esz)
 {
@@ -566,7 +576,7 @@ static void run_session(char *url)
 {
     AVFormatContext *f;
     Thread *ta = NULL, *tv = NULL;
-    AVPacket *p;
+    AVPacket *p = av_packet_alloc();
     char err[256] = "";
     int vi, ai, tries = 0, vi2, ai2, used, heap;
     int64_t good = now_us();
@@ -575,7 +585,7 @@ static void run_session(char *url)
     LOG("memory: %d kB used of %d kB", used, heap);
     pick_variant(url, 4096);
     f = P.abort ? NULL : open_input(url, err, sizeof err);
-    if (!f) { if (!P.abort) set_state(PL_ERROR, "%s", err); return; }
+    if (!f || !p) { if (!P.abort) set_state(PL_ERROR, "%s", f ? "Out of memory." : err); goto out; }
     if (choose(f, &vi, &ai, err, sizeof err) || setup(f, vi, ai, err, sizeof err)) { set_state(PL_ERROR, "%s", err); goto out; }
     mutex_lock(P.m);
     P.t0 = f->start_time == NOPTS ? 0 : f->start_time;
@@ -591,8 +601,8 @@ static void run_session(char *url)
     while (!P.abort) {
         int r, total;
         if (P.seek_req) {
-            int64_t to = P.seek + P.t0;
-            P.seek_req = 0;
+            int64_t to;
+            mutex_lock(P.m); to = P.seek + P.t0; P.seek_req = 0; mutex_unlock(P.m);
             if (av_seek_frame(f, -1, to, AVSEEK_FLAG_BACKWARD) >= 0) {
                 mutex_lock(P.m);
                 q_clear(&P.a); q_clear(&P.v);
@@ -603,22 +613,17 @@ static void run_session(char *url)
         }
         total = P.a.bytes + P.v.bytes;
         if (P.eof || total > QHARD || (total > QMAX && (!P.has_a || P.a.count) && (!P.has_v || P.v.count))) { sleep_us(10000); continue; }
-        p = av_packet_alloc();
-        if (!p) { sleep_us(10000); continue; }
         r = av_read_frame(f, p);
         if (r >= 0) {
-            AVStream *s = f->streams[p->stream_index];
+            AVStream *s = f->streams[p->stream_index]; int v = p->stream_index == vi && P.has_v, a = p->stream_index == ai && P.has_a;
+            AVPacket *o = v || a ? own_copy(p) : NULL;
             int64_t pts = p->pts == NOPTS ? NOPTS : av_rescale_q(p->pts, s->time_base, AV_TIME_BASE_Q);
             int64_t dts = p->dts == NOPTS ? NOPTS : av_rescale_q(p->dts, s->time_base, AV_TIME_BASE_Q);
             good = now_us(); tries = 0;
-            mutex_lock(P.m);
-            if (p->stream_index == vi && P.has_v) { q_put(&P.v, p, pts, dts, P.serial); p = NULL; }
-            else if (p->stream_index == ai && P.has_a) { q_put(&P.a, p, pts, dts, P.serial); p = NULL; }
-            mutex_unlock(P.m);
-            av_packet_free(&p);
+            if (o) { mutex_lock(P.m); q_put(v ? &P.v : &P.a, o, pts, dts, P.serial); mutex_unlock(P.m); }
+            av_packet_unref(p);
             continue;
         }
-        av_packet_free(&p);
         if (r == AVERROR(EAGAIN)) { sleep_us(5000); continue; }
         if (P.abort) break;
         if (!P.live) { P.eof = 1; continue; }
@@ -649,6 +654,7 @@ out:
     if (P.bsf) av_bsf_free(&P.bsf);
     if (P.actx) avcodec_free_context(&P.actx);
     if (f) avformat_close_input(&f);
+    av_packet_free(&p);
 }
 
 static void session_thread(void *arg)
@@ -661,7 +667,7 @@ static void session_thread(void *arg)
             P.pending = 0; go = 1; P.abort = 0;
             snprintf(spec, sizeof spec, "%s", P.spec);
             P.eof = P.adone = P.vdone = P.seek_req = P.seekable = P.playing = 0;
-            P.vinfo[0] = P.ainfo[0] = 0;
+            P.vinfo[0] = P.ainfo[0] = 0; P.pieces = 0;
             P.serial++; P.shown = P.dropped = P.fps_n = 0; P.fps = 0; P.fps_t = now_us();
             P.state = PL_OPENING; P.t0 = P.dur = 0; P.endpts = P.wpts = 0;
         }
@@ -669,13 +675,16 @@ static void session_thread(void *arg)
         if (go) { url_split_headers(spec, url, sizeof url, P.headers, sizeof P.headers); run_session(url); }
         else sleep_us(5000);
     }
+    P.gone = 1;
 }
+
+static void quiet(void *a, int level, const char *f, va_list v) { }
 
 int player_init(void)
 {
     P.m = mutex_new();
     if (frames_alloc(P.f, NFRAMES)) return -1;
-    av_log_set_level(AV_LOG_ERROR);
+    av_log_set_callback(quiet);         /* a damaged channel causes hundreds of messages a second that nobody sees */
     /* damaged data can ask for absurd amounts; the heap never gives memory back to the system */
     av_max_alloc(16 << 20);
     P.session = thread_start(session_thread, NULL, 1, "session");
@@ -698,6 +707,15 @@ void player_stop(void)
     mutex_unlock(P.m);
 }
 
+/* Decoder and connection should be closed before the program ends, if that does not take too long. */
+void player_exit(void)
+{
+    int i;
+    player_stop(); P.quit = 1;
+    for (i = 0; i < 300 && !P.gone; i++) sleep_us(10000);
+    if (P.gone) thread_join(P.session);
+}
+
 void player_pause(int on)
 {
     mutex_lock(P.m);
@@ -718,7 +736,7 @@ void player_info(PlayerInfo *i)
     memset(i, 0, sizeof *i);
     mutex_lock(P.m);
     i->state = P.state; memcpy(i->msg, P.msg, sizeof i->msg);
-    i->dur = P.dur; i->paused = P.paused; i->live = P.live; i->seekable = P.seekable;
+    i->dur = P.dur; i->paused = P.paused; i->seekable = P.seekable;
     i->pos = P.seek_req ? P.seek : P.state == PL_PLAYING || P.state == PL_BUFFERING ? (P.has_a && P.aserial != P.serial ? P.wpts : clock_now()) - P.t0 : 0;
     if (P.state == PL_ENDED) i->pos = P.dur;
     if (i->pos < 0) i->pos = 0;

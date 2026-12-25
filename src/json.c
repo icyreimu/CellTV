@@ -5,7 +5,6 @@
  */
 /* IPTV panels disagree about JSON types ("12" or 12 or null), so this reader is tolerant by
  * design, like OpenTV's XtreamApi.kt. It works on text and never builds a tree. */
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "celltv.h"
@@ -13,40 +12,52 @@
 void json_split_init(JsonSplit *s, JsonObjCb cb, void *ctx) { memset(s, 0, sizeof *s); s->cb = cb; s->ctx = ctx; }
 void json_split_free(JsonSplit *s) { free(s->buf); s->buf = NULL; }
 
-static void push(JsonSplit *s, char c)
+/* Keeps the beginning of an object whose end is not here yet. */
+static void keep(JsonSplit *s, const char *p, size_t n)
 {
-    if (s->len + 1 >= s->cap) {
-        size_t n = s->cap ? s->cap * 2 : 4096;
-        char *b = n > 24 * 1024 * 1024 ? NULL : realloc(s->buf, n);
-        if (!b) return;
-        s->buf = b; s->cap = n;
+    if (s->len + n > s->cap) {
+        size_t c = s->cap ? s->cap : 4096;
+        char *b;
+        while (c < s->len + n) c *= 2;
+        b = c > 24 * 1024 * 1024 ? NULL : realloc(s->buf, c);
+        if (!b) { s->bad = 1; return; }
+        s->buf = b; s->cap = c;
     }
-    s->buf[s->len++] = c;
+    memcpy(s->buf + s->len, p, n); s->len += n;
 }
 
+/* Lists can be 20 MB, so this only looks at what matters and hands out objects where they are; the few
+ * that lie across two pieces are copied together first. */
 void json_split_feed(JsonSplit *s, const char *p, size_t n)
 {
-    size_t i;
-    for (i = 0; i < n; i++) {
-        char c = p[i];
-        int cap = s->cap_depth;          /* depth at which the captured object lives, 0 = none */
+    static const char mark[256] = { ['"'] = 1, ['{'] = 1, ['['] = 1, ['}'] = 1, [']'] = 1 };
+    const char *e = p + n, *from = p;         /* where the current object begins in this piece */
+    while (p < e) {
+        char c;
         if (s->instr) {
-            if (cap) push(s, c);
-            if (s->esc) s->esc = 0; else if (c == '\\') s->esc = 1; else if (c == '"') s->instr = 0;
+            if (s->esc) { s->esc = 0; p++; continue; }
+            while (p < e && *p != '"' && *p != '\\') p++;
+            if (p < e) { if (*p == '"') s->instr = 0; else s->esc = 1; p++; }
             continue;
         }
-        if (c == '"') { s->instr = 1; if (cap) push(s, c); continue; }
-        if (c == '[' || c == '{') {
+        while (p < e && !mark[(unsigned char)*p]) p++;
+        if (p == e) break;
+        c = *p++;
+        if (c == '"') s->instr = 1;
+        else if (c == '{' || c == '[') {
             s->depth++;
-            if (s->depth == 1 && c == '[') { s->arr = 1; continue; }
-            if (!cap && c == '{' && s->depth == (s->arr ? 2 : 1)) { s->cap_depth = s->depth; s->len = 0; }
-            if (s->cap_depth) push(s, c);
-        } else if (c == ']' || c == '}') {
-            if (cap) push(s, c);
-            if (cap && s->depth == cap) { s->cap_depth = 0; s->cb(s->ctx, s->buf, s->len); }
+            if (s->depth == 1 && c == '[') s->arr = 1;
+            else if (!s->open && c == '{' && s->depth == (s->arr ? 2 : 1)) { s->open = s->depth; s->len = 0; s->bad = 0; from = p - 1; }
+        } else {
+            if (s->open && s->depth == s->open) {
+                s->open = 0;
+                if (s->len || s->bad) { if (!s->bad) keep(s, from, p - from); if (!s->bad) s->cb(s->ctx, s->buf, s->len); }
+                else s->cb(s->ctx, from, p - from);
+            }
             if (s->depth) s->depth--;
-        } else if (cap) push(s, c);
+        }
     }
+    if (s->open && !s->bad) keep(s, from, e - from);
 }
 
 static const char *ws(const char *p, const char *e) { while (p < e && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',')) p++; return p; }
@@ -62,33 +73,45 @@ static const char *skip(const char *p, const char *e)
     return e;
 }
 
-const char *json_find(const char *o, size_t len, const char *key, size_t *vlen)
+/* Finds all the wanted keys directly inside an object in a single pass. */
+void json_pick(const char *o, size_t len, const JsonKey *key, JsonVal *val, int nk)
 {
-    const char *p = o, *e = o + len;
-    size_t kl = strlen(key);
-    p = ws(p, e);
-    if (p >= e || *p != '{') return NULL;
+    const char *p, *e = o + len;
+    int i;
+    memset(val, 0, nk * sizeof *val);
+    if (!o) return;
+    p = ws(o, e);
+    if (p >= e || *p != '{') return;
     p++;
     while ((p = ws(p, e)) < e && *p == '"') {
         const char *k = p + 1, *ke = skip(p, e), *v, *ve;
+        size_t kl = ke - 1 - k;
         p = ws(ke, e);
-        if (p >= e || *p != ':') return NULL;
-        v = ws(p + 1, e); ve = skip(v, e);
-        if ((size_t)(ke - 1 - k) == kl && !memcmp(k, key, kl)) {
+        if (p >= e || *p != ':') return;
+        v = ws(p + 1, e); ve = skip(v, e); p = ve;
+        for (i = 0; i < nk; i++) if (kl == key[i].n && *k == *key[i].s && !memcmp(k, key[i].s, kl) && !val[i].p) {
             while (ve > v && (ve[-1] == ' ' || ve[-1] == '\n' || ve[-1] == '\r' || ve[-1] == '\t')) ve--;
-            *vlen = ve - v;
-            return v;
+            val[i].p = v; val[i].n = ve - v;
+            break;
         }
-        p = ve;
     }
-    return NULL;
+}
+
+JsonVal json_get(const char *o, size_t len, const char *key)
+{
+    JsonKey k = { key, strlen(key) }; JsonVal v;
+    json_pick(o, len, &k, &v, 1);
+    return v;
 }
 
 static unsigned h4(const char *p) { unsigned v = 0; int i; for (i = 0; i < 4; i++) { char c = p[i]; v = v * 16 + (c >= 'a' ? c - 'a' + 10 : c >= 'A' ? c - 'A' + 10 : c - '0'); } return v & 0xffff; }
 
-void json_decode(const char *v, size_t n, char *o, size_t osz)
+int json_text(JsonVal val, char *o, size_t osz)
 {
-    size_t i, k = 0;
+    const char *v = val.p;
+    size_t n = val.n, i, k = 0;
+    o[0] = 0;
+    if (!v || (n == 4 && !memcmp(v, "null", 4))) return 0;
     if (n >= 2 && *v == '"') { v++; n -= 2; }
     for (i = 0; i < n && k + 5 < osz; i++) {
         unsigned c = (unsigned char)v[i];
@@ -105,21 +128,13 @@ void json_decode(const char *v, size_t n, char *o, size_t osz)
         } else o[k++] = c;
     }
     o[k] = 0;
-}
-
-int json_str(const char *obj, size_t len, const char *key, char *out, size_t osz)
-{
-    size_t n; const char *v = json_find(obj, len, key, &n);
-    out[0] = 0;
-    if (!v || (n == 4 && !memcmp(v, "null", 4))) return 0;
-    json_decode(v, n, out, osz);
     return 1;
 }
 
-long json_int(const char *obj, size_t len, const char *key, long def)
+long json_num(JsonVal val, long def)
 {
     char t[64], *e; long v;
-    if (!json_str(obj, len, key, t, sizeof t)) return def;
+    if (!json_text(val, t, sizeof t)) return def;
     v = strtol(t, &e, 10);
     return e == t ? def : v;
 }

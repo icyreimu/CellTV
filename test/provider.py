@@ -4,13 +4,18 @@
     test/make-media.sh            once, makes the pictures and sounds
     python3 test/provider.py      http on 127.0.0.1:8099
     python3 test/provider.py --demo    a small, tidy channel list, for screenshots
+    python3 test/provider.py --many    also 60,000 films and 15,000 series
+    python3 test/provider.py --https   https too, on port 8443, with a certificate made for the occasion
 
 Login: viewer, password: p@ss w&rd. Channels from 200 on start in the middle of the stream like real
 ones, and every fifth of them loses packets. /get.php refuses with error 884 like some providers do.
+Of the channel icons, some are missing, damaged, huge, slow, or on a server that does not exist.
+With --log, every request is printed with its time.
 """
-import base64, http.server, json, os, random, sys, time, urllib.parse as U
+import base64, functools, http.server, json, math, os, random, ssl, struct, subprocess, sys, threading, time, urllib.parse as U, zlib
 D = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'media', '')
 DEMO = '--demo' in sys.argv
+MANY = '--many' in sys.argv
 PASSWORD = 'p@ss w&rd'
 
 DEMO_GROUPS = {
@@ -22,12 +27,57 @@ DEMO_GROUPS = {
     'Kids': ['Story Time', 'Puppet Show', 'Science Club'],
 }
 
+# ---- made-up logos, drawn from formulas ----
+def png(w, h, lines):       # lines of red, green, blue, opacity
+    chunk = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)) +
+            chunk(b'IDAT', zlib.compress(b''.join(b'\0' + bytes(l) for l in lines), 6)) + chunk(b'IEND', b''))
+
+COLOURS = [(236, 92, 80), (64, 156, 255), (255, 186, 56), (72, 200, 140), (180, 110, 240), (250, 130, 60), (80, 210, 220), (240, 110, 170)]
+def shape(k, x, y):         # -1..1 each; 0 nothing, 1 first colour, 2 second colour
+    r, a = math.hypot(x, y), math.atan2(y, x)
+    if k == 0: return 1 if r < .62 else 2 if abs(math.hypot(x * .55, (y + x * .35) * 1.9) - .62) < .1 else 0
+    if k == 1: return 0 if max(abs(x), abs(y)) > .9 else 2 if -.35 < x < .55 and abs(y) < (.55 - x) * .62 else 1
+    if k == 2: return next((1 + i % 2 for i, t in enumerate((.1, -.35, .35, -.8)) if abs(x + .69 - i * .46) < .17 and t < y < .85), 0)
+    if k == 3: return 1 if r < .5 else 2 if r < .95 and math.cos(a * 8) > .45 else 0
+    if k == 4: return 2 if math.hypot(x - .45, y + .5) < .22 else 1 if y < .8 and y > -.5 + abs(x + .25) * 1.5 or y < .8 and y > 0 + abs(x - .5) * 1.6 else 0
+    if k == 5: return next((i % 2 + 1 for i in range(3) if abs(y - .5 * (i - 1) - .16 * math.sin(x * 5)) < .13 and abs(x) < .95), 0)
+    if k == 6: return 1 if r < .55 + .38 * math.cos(a * 5 + math.pi / 2) ** 2 * (1 if math.cos(a * 5 + math.pi / 2) > 0 else 0) else 0
+    if k == 7: return 0 if r > .92 else 0 if math.hypot(x - .42, y + .2) < .68 else 1
+    if k == 8: return 2 if r < .2 else 1 if abs(a) < .8 and (abs(r - .5) < .1 or abs(r - .85) < .1) or abs(a) > 2.34 and (abs(r - .5) < .1 or abs(r - .85) < .1) else 0
+    if k == 9: return 0 if abs(x) + abs(y) > .95 else 2 if abs(x) + abs(y) < .45 else 1
+    if k == 10: return 0 if r > .93 else 2 if (math.floor(x * 3 + 9) + math.floor(y * 3 + 9)) % 2 else 1
+    return 0 if r > .93 else 2 if r < .3 or .5 < r < .7 else 1
+
+@functools.lru_cache(maxsize=200)
+def logo(n, size=100):
+    k = n * 5 % 12; one = COLOURS[n % 8]; two = COLOURS[(n * 3 + 5) % 8] if n % 3 else (245, 245, 250); lines = []
+    for j in range(size):
+        l = []
+        for i in range(size):
+            c = [shape(k, (i + u) / size * 2 - 1, (j + v) / size * 2 - 1) for u in (.25, .75) for v in (.25, .75)]
+            m = [one if q == 1 else two for q in c if q]
+            l += [sum(q[t] for q in m) // len(m) for t in range(3)] + [255 * len(m) // 4] if m else [0, 0, 0, 0]
+        lines.append(l)
+    return png(size, size, lines)
+
+@functools.lru_cache(maxsize=1)
+def huge():
+    a, b = [240, 60, 60, 255] * 1300, [60, 90, 230, 255] * 1300
+    return png(3900, 2800, [(a + [0] * 5200 + b) if j < 1400 else (b + [0] * 5200 + a) for j in range(2800)])
+
+# where the icon of number n is, and what happens there
+def icon_url(n):
+    k = n % 40
+    return ('http://server.dead/icon/%d.png' if k == 37 else 'http://127.0.0.1:9/icon/%d.png' if k == 38 else
+            'https://localhost:8443/icon/%d.png' if k == 39 else 'http://127.0.0.1:8099/icon/%d.png') % n
+
 def cats(names): return [{'category_id': str(i), 'category_name': n} for i, n in enumerate(names)]
 
 if DEMO:
     LIVE_CATS = cats(DEMO_GROUPS)
     LIVE = [{'name': n, 'category_id': str(i)} for i, g in enumerate(DEMO_GROUPS) for n in DEMO_GROUPS[g]]
-    LIVE = [dict(c, num=i + 1, stream_id=300 + i) for i, c in enumerate(LIVE)]
+    LIVE = [dict(c, num=i + 1, stream_id=300 + i, stream_icon=f'http://127.0.0.1:8099/icon/{i}.png') for i, c in enumerate(LIVE)]
     FILM = 'The Long Way Up (2019)'
     EPG = ['How bridges stay up', 'The quiet valley']
 else:
@@ -39,11 +89,27 @@ else:
             {'num': 4, 'name': 'HEVC Channel', 'stream_id': 104, 'category_id': '0'},
             {'num': 5, 'name': 'Refused Channel', 'stream_id': 105, 'category_id': '1'},
             {'num': 6, 'name': 'Widescreen Channel', 'stream_id': 106, 'category_id': '0'}, {'name': None}]
+    # as wordy as real panels are
     LIVE += [{'num': i, 'name': f'Channel {i} — a rather long name that does not fit in the row at all',
-              'stream_id': i, 'category_id': str(i % 40)} for i in range(200, 30200)]
+              'stream_type': 'live', 'stream_id': i, 'stream_icon': icon_url(i // 2),
+              'epg_channel_id': f'channel{i}.example', 'added': '1612345678', 'is_adult': '0', 'category_id': str(i % 40),
+              'category_ids': [i % 40], 'custom_sid': '', 'tv_archive': 0, 'direct_source': '', 'tv_archive_duration': 0,
+              'thumbnail': ''} for i in range(200, 30200)]
     FILM = 'A Test Film (2024)'
     EPG = ['Evening News', 'Wetter für morgen']
 
+MOVIES = [{'num': 1, 'name': FILM, 'stream_id': 900, 'category_id': 7, 'container_extension': 'mp4'}]
+SERIES = [{'num': 1, 'name': 'A Test Series', 'series_id': 55, 'category_id': '8'}]
+if MANY:
+    MOVIES += [{'num': i, 'name': f'Film number {i} (2{i % 25:03d})', 'stream_type': 'movie', 'stream_id': 100000 + i,
+                'stream_icon': f'https://image.example.org/t/p/w600_and_h900_bestv2/{i * 7919:x}abcdef.jpg', 'rating': '6.5',
+                'rating_5based': 3.3, 'added': '1612345678', 'is_adult': '0', 'category_id': str(700 + i % 60),
+                'category_ids': [700 + i % 60], 'container_extension': 'mkv' if i % 3 else 'mp4', 'custom_sid': '',
+                'direct_source': ''} for i in range(2, 60002)]
+    SERIES += [{'num': i, 'name': f'Series number {i}', 'series_id': 200000 + i, 'cover': f'https://image.example.org/{i}.jpg',
+                'plot': 'Two people meet, and things happen that neither of them \\"expected\\". ' * 4, 'cast': 'A. Nobody, B. Someone',
+                'director': '', 'genre': 'Drama / Comedy', 'releaseDate': '2019-01-01', 'last_modified': '1612345678',
+                'rating': '7', 'category_id': str(800 + i % 20)} for i in range(2, 15002)]
 EPISODES = {'1': [{'id': '901', 'episode_num': 1, 'title': 'Pilot {odd} "title"', 'container_extension': 'mp4', 'season': 1}],
             '2': [{'id': '902', 'episode_num': 1, 'title': 'Return', 'container_extension': 'mp4', 'season': 2}]}
 b64 = lambda t: base64.b64encode(t.encode()).decode()
@@ -51,17 +117,21 @@ API = {
     None: {'user_info': {'auth': 1, 'status': 'Active', 'exp_date': '1830000000'}, 'server_info': {}},
     'get_live_categories': LIVE_CATS, 'get_live_streams': LIVE,
     'get_vod_categories': [{'category_id': '7', 'category_name': 'Drama'}],
-    'get_vod_streams': [{'num': 1, 'name': FILM, 'stream_id': 900, 'category_id': 7, 'container_extension': 'mp4'}],
+    'get_vod_streams': MOVIES,
     'get_series_categories': [{'category_id': '8', 'category_name': 'Comedy'}],
-    'get_series': [{'num': 1, 'name': 'A Test Series', 'series_id': 55, 'category_id': '8'}],
+    'get_series': SERIES,
     'get_series_info': {'info': {'name': 'x'}, 'episodes': EPISODES},
     'get_short_epg': {'epg_listings': [{'title': b64(EPG[0]), 'start': '2026-12-23 18:00:00'}, {'title': b64(EPG[1]), 'start': 'x'}]},
 }
+READY = {id(o): json.dumps(o).encode() for o in API.values()}     # so that tests do not measure this script
 STREAMS = [('live.ts', 0), ('sd.ts', 0), ('hd.ts', 0), ('i50.ts', 0), ('live.ts', .002)]
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     def log_message(self, *a): pass
+    def setup(self): self.note('connected'); super().setup()
+    def note(self, what):
+        if '--log' in sys.argv: sys.stdout.write('%.3f %s\n' % (time.time(), what)); sys.stdout.flush()
 
     def empty(self, code, **headers):
         self.send_response(code, 'x')
@@ -69,10 +139,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Length', '0'); self.end_headers()
 
     def json(self, o):          # in odd-sized chunks, as real servers do
-        b = json.dumps(o).encode()
+        b = READY.get(id(o)) or json.dumps(o).encode()
         self.send_response(200); self.send_header('Transfer-Encoding', 'chunked'); self.end_headers()
-        for i in range(0, len(b), 7001):
-            c = b[i:i + 7001]; self.wfile.write(b'%x\r\n' % len(c) + c + b'\r\n')
+        for i in range(0, len(b), 60001):
+            c = b[i:i + 60001]; self.wfile.write(b'%x\r\n' % len(c) + c + b'\r\n')
         self.wfile.write(b'0\r\n\r\n')
 
     def file(self, path):
@@ -87,6 +157,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             f.seek(a); n = b - a + 1
             while n > 0:
                 c = f.read(min(65536, n)); n -= len(c); self.wfile.write(c)
+
+    def send(self, b, kind='image/png'):
+        self.send_response(200); self.send_header('Content-Type', kind); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
+
+    def icon(self, n):
+        k = n % 40
+        if DEMO or k < 28: return self.send(logo(n % 96))
+        if k == 28: return self.empty(404)
+        if k == 29: return self.send(logo(3)[:-300])
+        if k == 30: return self.send(b'<html><body>Not here</body></html>' * 30, 'text/html')
+        if k == 31: return self.empty(302, Location='/icon/%d.png' % (n - 31))
+        if k == 32: time.sleep(3); return self.send(logo(n % 96))
+        if k == 33: return self.send(huge())
+        if k == 34: time.sleep(40); return
+        if k == 35: return self.send(b'\xff\xd8' + bytes(3000000))
+        if k == 36: return self.empty(503)
+        self.send(logo(n % 96))
 
     def live(self, name, middle=False, loss=0, seconds=0):
         """Sends a stream at about 1.3 times its own speed, for ever unless seconds is given."""
@@ -104,11 +191,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = U.urlparse(self.path); q = dict(U.parse_qsl(u.query)); p = u.path
+        self.note('ask ' + (q.get('action', 'login') if q else p))
         try:
             if p == '/player_api.php':
                 if q.get('password') != PASSWORD: return self.json({'user_info': {'auth': 0}})
                 if q.get('action') in API: return self.json(API[q.get('action')])
             elif p == '/get.php': return self.empty(884)
+            elif p.startswith('/icon/'): return self.icon(int(p[6:].split('.')[0]))
             elif p.startswith('/live/'):
                 n = p.split('/')[-1][:-3]
                 if DEMO: return self.live('demo.ts')
@@ -125,5 +214,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif '..' not in p and os.path.isfile(D + p[1:]): return self.file(D + p[1:])
             self.empty(404)
         except (BrokenPipeError, ConnectionResetError): pass
+        finally: self.note('end ' + (q.get('action', 'login') if q else p))
 
+def secure(port):
+    c, k = D + 'cert.pem', D + 'key.pem'
+    if not os.path.exists(c):
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', k, '-out', c, '-days', '3650',
+                        '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1'], check=True, capture_output=True)
+    x = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); x.load_cert_chain(c, k)
+    s = http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler); s.socket = x.wrap_socket(s.socket, server_side=True)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+
+if '--https' in sys.argv: secure(8443)
 http.server.ThreadingHTTPServer(('127.0.0.1', 8099), Handler).serve_forever()

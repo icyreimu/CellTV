@@ -9,8 +9,6 @@
 #include <string.h>
 #include <stdarg.h>
 #include <malloc.h>
-#include <unistd.h>
-#include <sys/stat.h>
 #include <ppu-types.h>
 #include <ppu-lv2.h>
 #include <ppu-asm.h>
@@ -29,7 +27,6 @@
 #include <io/pad.h>
 #include <audio/audio.h>
 #include <net/net.h>
-#include <net/netctl.h>
 #include "celltv.h"
 
 SYS_PROCESS_PARAM(1001, 0x100000);
@@ -73,7 +70,15 @@ Mutex *mutex_new(void)
 void mutex_free(Mutex *m) { sysMutexDestroy(m->m); free(m); }
 void mutex_lock(Mutex *m) { sysMutexLock(m->m, 0); }
 void mutex_unlock(Mutex *m) { sysMutexUnlock(m->m); }
-static void tramp(void *a) { Thread *t = a; t->fn(t->a); sysThreadExit(0); }
+int netFreethreadContext(s64 thread, int self);       /* exists, but PSL1GHT's headers do not mention it */
+static void tramp(void *a)
+{
+    Thread *t = a;
+    t->fn(t->a);
+    /* The network library keeps some of its 128 kB for each thread that used it, until told otherwise. */
+    netFreethreadContext(0, 1);
+    sysThreadExit(0);
+}
 Thread *thread_start(void (*fn)(void *), void *a, int prio, const char *name)
 {
     static const int pr[3] = { 1500, 1002, 200 };       /* lower number = more urgent */
@@ -409,10 +414,13 @@ int main(void)
     }
     LOG("leaving");
     app_shutdown();
+    player_exit();
     aquit = 1; thread_join(athread);
     audioPortStop(aport); audioRemoveNotifyEventQueue(akey); audioPortClose(aport); sysEventQueueDestroy(aq, 0); audioQuit();
     gcmSetWaitFlip(ctx); rsxFinish(ctx, 1);
     sysUtilUnregisterCallback(SYSUTIL_EVENT_SLOT0);
+    LOG("done");
     if (g_log) fclose(g_log);
-    exit(0);
+    /* Not exit(): that gives back the memory first, and a thread can still be busy looking up a name. */
+    sysProcessExit(0);
 }

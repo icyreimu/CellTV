@@ -1,5 +1,27 @@
 # Changes
 
+## 0.3.0
+
+Channel icons (off by default, see Settings), and faster lists, channel changes and https.
+
+- Icons: switch them on with **Channel icons** in Settings. CellTV loads the icons of the rows on the
+  screen and the next few, once the list stands still, and nothing while something plays. They are shrunk
+  once and kept on the hard drive (32 MB at most), so later they appear at once. **Reload channels**
+  loads them again.
+- Lists load two to three times as fast and need a third less memory (measured in the simulator, not on a
+  console), and opening Favourites takes a fraction of the time.
+- Connections and https sessions are used again, so channel changes skip most of the work of connecting.
+  Channels sent in short pieces (HLS) no longer connect anew for every piece.
+- Changing channels never waits for the programme information of the channel before.
+- Passing by a section no longer starts loading it, and the update check waits for the channel list.
+- Emoji in channel names no longer make the console read three of its font files.
+- Fixes a rare crash while watching: video data was handed between threads without protection.
+- Fixes the network failing after hundreds of channel changes on a console: memory that its network
+  library keeps for each thread was never given back.
+- Quitting closes the decoder and the connection first.
+- Trying again after an error, in a film from a playlist, no longer changes what Square adds to the
+  favourites.
+
 ## 0.2.1
 
 Fixes leftovers of the playback bar in the black strips of widescreen films.

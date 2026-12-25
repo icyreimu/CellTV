@@ -47,13 +47,13 @@ static int hexbytes(const char *s, unsigned char *o, int n)
 
 static void check(void)
 {
-    char buf[2048], err[200], *l, *save = NULL; int n = 0, r = 0, sum = 0;
+    char buf[2048], err[200], *l, *save = NULL; int n = 0, r = 0, sum = 0, status;
     Http *h;
     U.version[0] = U.notes[0] = 0; U.size = 0;
-    h = http_open_strict(BASE "/latest/download/update.txt", &U.abort, err, sizeof err);
+    h = http_open(BASE "/latest/download/update.txt", NULL, 0, 0, HTTP_STRICT, &U.abort, &status, err, sizeof err);
     if (!h) {
         U.state = UP_FAILED;
-        snprintf(U.msg, sizeof U.msg, "Could not check for updates. %s", strstr(err, "404") ? "No release has been published yet." : err);
+        snprintf(U.msg, sizeof U.msg, "Could not check for updates. %s", status == 404 ? "No release has been published yet." : err);
         return;
     }
     while (n < (int)sizeof buf - 1 && (r = http_read(h, buf + n, sizeof buf - 1 - n)) > 0) n += r;
@@ -97,7 +97,7 @@ static void install(void)
     U.state = UP_FAILED;
     if (!b) { snprintf(U.msg, sizeof U.msg, "Out of memory."); return; }
     snprintf(url, sizeof url, BASE "/download/v%s/EBOOT.BIN", U.version);
-    h = http_open_strict(url, &U.abort, err, sizeof err);
+    h = http_open(url, NULL, 0, 0, HTTP_STRICT, &U.abort, NULL, err, sizeof err);
     if (!h) { snprintf(U.msg, sizeof U.msg, "The update could not be downloaded. %s", err); free(b); return; }
     f = fopen(new_, "wb");
     if (!f) { snprintf(U.msg, sizeof U.msg, "The update could not be saved."); http_close(h); free(b); return; }
@@ -133,7 +133,13 @@ void update_check(void)
     start(0);
 }
 void update_install(void) { if (U.state == UP_AVAILABLE) start(1); }
-void update_stop(void) { if (U.t) { U.abort = 1; thread_join(U.t); U.t = NULL; } }
+void update_stop(void)
+{
+    int i;
+    U.abort = 1;
+    for (i = 0; U.t && !U.done && i < 200; i++) sleep_us(10000);       /* it can be stuck looking up a name */
+    if (U.t && U.done) { thread_join(U.t); U.t = NULL; }
+}
 
 void update_info(UpdateInfo *i)
 {

@@ -1,4 +1,4 @@
-# CellTV 0.2.1 - notices
+# Notices
 
 CellTV is a PlayStation 3 IPTV player based on OpenTV (https://github.com/opentvproject/opentv,
 commit 6e1a7b1), Copyright (C) 2026 The OpenTV Contributors. It was rewritten in C in December 2026;

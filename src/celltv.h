@@ -9,7 +9,7 @@
 #include <stddef.h>
 
 #define APP_NAME    "CellTV"
-#define APP_VERSION "0.2.1"
+#define APP_VERSION "0.3.0"
 
 /* ---- platform (plat_ps3.c / plat_host.c) ---- */
 typedef struct Mutex Mutex;
@@ -34,20 +34,23 @@ const char *plat_usb_path(int i);            /* NULL when out of candidates */
 typedef struct Http Http;
 extern int net_insecure;                     /* 1 = do not verify HTTPS certificates */
 int   net_init(void);
+enum {
+    HTTP_STRICT = 1,   /* https with a valid certificate or nothing, whatever the settings say; also for redirects */
+    HTTP_KEEP = 2,     /* more requests to this server will follow soon: keep the connection for them */
+    HTTP_QUICK = 4     /* nice to have only: give up on a slow server sooner */
+};
 /* headers: extra lines "Name: value\r\n". end: 0 = until the end, else exclusive end offset.
- * On failure returns NULL, writes a readable reason to err. */
-Http *http_open(const char *url, const char *headers, int64_t off, int64_t end,
-                volatile int *abort_flag, char *err, size_t errsz);
-/* https with a valid certificate or nothing, whatever the settings say; also for redirects */
-Http *http_open_strict(const char *url, volatile int *abort_flag, char *err, size_t errsz);
+ * On failure returns NULL and writes a readable reason to err. status, if given, gets the server's HTTP
+ * status, 0 if there was no answer, or -1 if there was no connection. */
+Http *http_open(const char *url, const char *headers, int64_t off, int64_t end, int flags,
+                volatile int *abort_flag, int *status, char *err, size_t errsz);
 int   http_read(Http *h, void *buf, int n);   /* >0 bytes, 0 end, <0 error */
 int64_t http_size(Http *h);                  /* total size or 0 */
 int   http_seekable(Http *h);
-int   http_status(Http *h);
 const char *http_url(Http *h);                /* after redirects */
-void  url_resolve(char *out, size_t osz, const char *base, const char *loc);
 void  http_close(Http *h);
-extern volatile int net_last_status;         /* HTTP status of the last failed open */
+void  http_tidy(int all);                    /* closes connections nobody used again; now and then, and at the end */
+void  url_resolve(char *out, size_t osz, const char *base, const char *loc);
 void  url_encode(char *dst, size_t dsz, const char *src);
 /* "http://x/y|User-Agent=z&Referer=w" -> url + header block */
 void  url_split_headers(const char *spec, char *url, size_t usz, char *hdr, size_t hsz);
@@ -56,27 +59,30 @@ void  url_split_headers(const char *spec, char *url, size_t usz, char *hdr, size
 /* Calls cb for every object that is an element of the outermost array (or, for an outermost
  * object, once with the whole object). Feed arbitrary chunks. */
 typedef void (*JsonObjCb)(void *ctx, const char *obj, size_t len);
-typedef struct { JsonObjCb cb; void *ctx; char *buf; size_t len, cap; int depth, instr, esc, arr, cap_depth; } JsonSplit;
+typedef struct { JsonObjCb cb; void *ctx; char *buf; size_t len, cap; int depth, instr, esc, arr, open, bad; } JsonSplit;
 void  json_split_init(JsonSplit *s, JsonObjCb cb, void *ctx);
 void  json_split_feed(JsonSplit *s, const char *p, size_t n);
 void  json_split_free(JsonSplit *s);
-/* Finds key directly inside object text; returns pointer to its value and length, or NULL. */
-const char *json_find(const char *obj, size_t len, const char *key, size_t *vlen);
+typedef struct { const char *s; size_t n; } JsonKey;
+#define JSON_KEY(s) { s, sizeof s - 1 }
+typedef struct { const char *p; size_t n; } JsonVal;      /* the text of a value; p is NULL if there is none */
+/* Finds several keys directly inside an object, in one pass. */
+void  json_pick(const char *obj, size_t len, const JsonKey *key, JsonVal *val, int nkeys);
+JsonVal json_get(const char *obj, size_t len, const char *key);
 /* Value as string, whatever its JSON type. Returns 1 if present and not null. */
-int   json_str(const char *obj, size_t len, const char *key, char *out, size_t osz);
-long  json_int(const char *obj, size_t len, const char *key, long def);
-void  json_decode(const char *v, size_t vlen, char *out, size_t osz);
+int   json_text(JsonVal v, char *out, size_t osz);
+long  json_num(JsonVal v, long def);
 /* Calls cb for each object directly inside the given array/object value. */
 void  json_each(const char *v, size_t vlen, JsonObjCb cb, void *ctx);
 
 /* ---- lists.c ---- */
 enum { KIND_LIVE, KIND_MOVIE, KIND_SERIES, KIND_COUNT };
 typedef struct {
-    const char *name;
-    const char *id;      /* stream id (Xtream) or guide id (M3U), "" if none */
-    const char *url;     /* playable address, NULL for a series */
-    int   group;         /* index into groups */
-    int   number;
+    const char *name;    /* in memory followed by the id and the address: item_id(), item_address() */
+    const char *icon;    /* address of the channel's icon; NULL if there is none or they are switched off */
+    uint32_t key;        /* text_hash() of the id, or of the name if there is no id */
+    int      number;
+    uint16_t group;      /* index into groups */
 } Item;
 typedef struct { const char *name; const char *id; int count; } Group;
 typedef struct Block { struct Block *next; size_t used, cap; char data[]; } Block;
@@ -84,32 +90,26 @@ typedef struct {
     Item  *items;  int nitems, citems;
     Group *groups; int ngroups, cgroups;
     Block *arena;
-    int    skipped, loaded;
+    int    loaded, with_icons, icons;     /* icons: how many items have one */
     int   *ghash;
 } Catalog;
 void  cat_free(Catalog *c);
-char *cat_str(Catalog *c, const char *s);
-int   cat_group(Catalog *c, const char *name, const char *id);
-Item *cat_add(Catalog *c, const char *name, const char *id, const char *url, int group, int number);
+unsigned text_hash(const char *s);
 
 typedef struct { int type; /* 0 none, 1 xtream, 2 m3u */ char url[1024], user[256], pass[256]; } Source;
 enum { SRC_NONE, SRC_XTREAM, SRC_M3U };
 
-typedef struct {
-    Catalog *cat; char *line; size_t len, cap;
-    char name[512], group[256], tvgid[256], hdrs[1024]; int number, have;
-} M3u;
-void  m3u_begin(M3u *m, Catalog *c);
-void  m3u_feed(M3u *m, const char *p, size_t n);
-void  m3u_end(M3u *m);
+const char *item_id(const Item *it);         /* Xtream: number of the stream. Playlists: "" */
+void  item_address(const Source *s, int kind, const Item *it, char *out, size_t osz);
+#define ICON_URL 512                         /* longer addresses of icons are left out */
 
-/* All return 0 on success; otherwise err holds text for the user. progress may be NULL. */
-int   load_m3u(Catalog *c, const Source *s, volatile int *abort_flag, volatile int *progress, char *err, size_t esz);
+/* All return 0 on success; otherwise err holds text for the user. icons: remember their addresses too. */
+int   load_m3u(Catalog *c, const Source *s, int icons, volatile int *abort_flag, volatile int *progress, int *status, char *err, size_t esz);
 /* A playlist link of the form http://server/get.php?username=..&password=.. holds a complete
  * Xtream login. Returns 1 and fills x if s is one. */
 int   m3u_to_xtream(const Source *s, Source *x);
 int   xtream_login(const Source *s, char *info, size_t isz, volatile int *abort_flag, char *err, size_t esz);
-int   xtream_load(Catalog *c, const Source *s, int kind, volatile int *abort_flag, volatile int *progress, char *err, size_t esz);
+int   xtream_load(Catalog *c, const Source *s, int kind, int icons, volatile int *abort_flag, volatile int *progress, char *err, size_t esz);
 int   xtream_episodes(Catalog *c, const Source *s, const char *series_id, volatile int *abort_flag, char *err, size_t esz);
 int   xtream_now_next(const Source *s, const char *stream_id, char *out, size_t osz, volatile int *abort_flag);
 
@@ -120,6 +120,31 @@ void  update_check(void);                    /* both run in the background */
 void  update_install(void);
 void  update_info(UpdateInfo *i);
 void  update_stop(void);
+
+/* ---- picture.c ---- */
+#define ICON_W 60                            /* size of an icon on the canvas */
+#define ICON_H 34
+typedef struct Shrinker Shrinker;            /* working memory, about 700 kB; free() it afterwards */
+Shrinker *shrinker_new(void);
+/* PNG, JPEG, WebP or GIF to a finished tile (ARGB, with round corners). file must be followed by 64 zero
+ * bytes. Returns 0 if it is no usable picture, or if *stop was set meanwhile. */
+int   shrink_icon(Shrinker *s, const uint8_t *file, int n, uint32_t *tile, volatile int *stop);
+void  blank_icon(uint32_t *tile);            /* for channels without an icon, or while it is not here yet */
+
+/* ---- icons.c: channel icons. All of it is for the main thread and returns at once. ---- */
+#define ICONS_MAX 32
+typedef struct {
+    const uint32_t *pix;                     /* ICON_W x ICON_H, good until the next icons_view; or NULL */
+    int64_t at;                              /* when it arrived */
+    int     known;                           /* is there, or will be in a moment, without a download */
+} IconView;
+/* Once per picture: starts or stops as wanted. Returns 1 if a new icon for the screen has arrived. */
+int   icons_poll(int on);
+/* The addresses (or NULL) of the rows on the screen, and after the first nvis those that come next. */
+void  icons_view(const char *const *url, int n, int nvis, IconView *out);
+void  icons_pause(int on);                   /* no downloads while something plays */
+void  icons_refresh(void);                   /* forget them all */
+void  icons_stop(void);                      /* at the end of the program: waits, but not for long */
 
 /* ---- player.c ---- */
 typedef struct {
@@ -134,12 +159,13 @@ typedef struct {
 } Frame;
 enum { PL_IDLE, PL_OPENING, PL_BUFFERING, PL_PLAYING, PL_ENDED, PL_ERROR };
 typedef struct {
-    int state; char msg[256]; int64_t pos, dur; int paused, live, seekable;
+    int state; char msg[256]; int64_t pos, dur; int paused, seekable;
     char video[96], audio[96]; int dropped, shown, vq, aq; float fps;
 } PlayerInfo;
 int   player_init(void);
 void  player_play(const char *spec, int live, int64_t start_us);
 void  player_stop(void);
+void  player_exit(void);           /* at the end of the program */
 Frame *player_frame(void);         /* main thread, once per refresh: frame to show or NULL */
 void  player_info(PlayerInfo *i);
 void  player_pause(int on);
@@ -178,6 +204,7 @@ void  ui_fill(int x, int y, int w, int h, uint32_t c);
 void  ui_round(int x, int y, int w, int h, int r, uint32_t c);
 int   ui_text(int x, int y, int size, uint32_t c, const char *s, int maxw); /* y = top; returns width */
 int   ui_text_w(int size, const char *s);
+void  ui_image(int x, int y, int w, int h, const uint32_t *pix, float a);    /* ARGB; a: 0..1 */
 void  ui_clip(int x, int y, int w, int h);
 void  ui_noclip(void);
 void  ui_offset(int x, int y);
@@ -194,9 +221,8 @@ void  ui_spinner(int cx, int cy, int r, uint32_t c, float phase);
 #define I_L2     "\xEE\x80\x86"
 #define I_R2     "\xEE\x80\x87"
 #define I_SELECT "\xEE\x80\x88"
-#define I_START  "\xEE\x80\x89"
-#define I_UPDOWN "\xEE\x80\x8A"
-#define I_LEFTRIGHT "\xEE\x80\x8B"
+#define I_UPDOWN "\xEE\x80\x89"
+#define I_LEFTRIGHT "\xEE\x80\x8A"
 #define C_BG      0x07080C
 #define C_SURFACE 0x0D0F16
 #define C_PANEL   0x171A24

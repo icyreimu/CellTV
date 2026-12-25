@@ -35,10 +35,17 @@ void ui_init(void)
     fonts[0].ok = stbtt_InitFont(&fonts[0].i, font_ttf, 0);
 }
 
+/* Reading one of the console's fonts takes a moment and some megabytes, so it must be worth it: symbols
+ * and emoji, which many channel names contain, are not in there. */
+static int cjk(int cp)
+{ return (cp >= 0x1100 && cp < 0x1200) || (cp >= 0x2E80 && cp < 0xD800) || (cp >= 0xF900 && cp < 0xFB00) || (cp >= 0xFE30 && cp < 0xFE50) || (cp >= 0xFF00 && cp < 0xFFF0) || (cp >= 0x20000 && cp < 0x32000); }
+static int hangul(int cp) { return (cp >= 0x1100 && cp < 0x1200) || (cp >= 0x3130 && cp < 0x3190) || (cp >= 0xA960 && cp < 0xA980) || (cp >= 0xAC00 && cp < 0xD800); }
+
 static int font_for(int cp)
 {
     int i;
     for (i = 0; i < NF; i++) {
+        if (i && (!cjk(cp) || (i == 2) != hangul(cp))) continue;       /* number 2 is the Korean one */
         if (!fonts[i].tried) {
             FILE *f = fopen(extra[i - 1], "rb");
             fonts[i].tried = 1;
@@ -105,6 +112,26 @@ void ui_noclip(void) { CX0 = CY0 = 0; CX1 = UI_W; CY1 = UI_H; }
 void ui_offset(int x, int y) { OX = x; OY = y; }
 void ui_alpha(float a) { A = a <= 0 ? 0 : a >= 1 ? 256 : (unsigned)(a * 256); }
 
+/* The PS3's processor reads memory into its cache before it writes there, 128 bytes at a time. All of them
+ * will be overwritten here, so it is told not to bother; that halves the traffic. */
+#ifdef __PPU__
+#define CLAIM(p) asm volatile("dcbz 0,%0" : : "r"(p) : "memory")
+#else
+#define CLAIM(p)
+#endif
+static void fill_row(uint32_t *p, int n, uint32_t c)
+{
+    uint64_t cc = (uint64_t)c << 32 | c;
+    for (; n > 0 && (uintptr_t)p & 127; n--) *p++ = c;
+    for (; n >= 32; n -= 32) {
+        uint64_t *q = (uint64_t *)p, *e = q + 16;
+        CLAIM(q);
+        for (; q < e; q += 4) { q[0] = cc; q[1] = cc; q[2] = cc; q[3] = cc; }
+        p = (uint32_t *)e;
+    }
+    while (n-- > 0) *p++ = c;
+}
+
 void ui_fill(int x, int y, int w, int h, uint32_t c)
 {
     int i, j;
@@ -119,15 +146,21 @@ void ui_fill(int x, int y, int w, int h, uint32_t c)
         for (j = 0; j < h; j++) { uint32_t *p = T + (y + j) * UI_W + x; for (i = 0; i < w; i++) p[i] = mix(p[i], c, A); }
         return;
     }
-    for (j = 0; j < h; j++) {
-        uint32_t *p = T + (y + j) * UI_W + x;
-        i = 0;
-        if (w >= 16) {                       /* eight bytes at a time: a quarter of the time on the PS3 */
-            uint64_t cc = (uint64_t)c << 32 | c, *q;
-            if ((uintptr_t)p & 4) p[i++] = c;
-            for (q = (uint64_t *)(p + i); i + 8 <= w; i += 8, q += 4) { q[0] = cc; q[1] = cc; q[2] = cc; q[3] = cc; }
-        }
-        for (; i < w; i++) p[i] = c;
+    for (j = 0; j < h; j++) fill_row(T + (y + j) * UI_W + x, w, c);
+}
+
+/* A finished picture; only its corners let anything shine through. */
+void ui_image(int x, int y, int w, int h, const uint32_t *pix, float alpha)
+{
+    int i, j, i0, i1, j0, j1; unsigned a = alpha <= 0 ? 0 : alpha >= 1 ? A : (unsigned)(alpha * A);
+    x += OX; y += OY;
+    i0 = x < CX0 ? CX0 - x : 0; i1 = x + w > CX1 ? CX1 - x : w;
+    j0 = y < CY0 ? CY0 - y : 0; j1 = y + h > CY1 ? CY1 - y : h;
+    if (i1 <= i0 || !a) return;
+    for (j = j0; j < j1; j++) {
+        const uint32_t *s = pix + j * w; uint32_t *d = T + (y + j) * UI_W + x;
+        if (a == 256 && (s[0] & s[w - 1]) >= 0xFF000000) { memcpy(d + i0, s + i0, (i1 - i0) * 4); continue; }
+        for (i = i0; i < i1; i++) { unsigned c = s[i] >> 24; d[i] = mix(d[i], s[i], (c + (c >> 7)) * a >> 8); }
     }
 }
 
@@ -170,10 +203,10 @@ void ui_round(int x, int y, int w, int h, int r, uint32_t c)
  * They are written into texts as the private characters I_CROSS and so on, so that they take part in
  * measuring, wrapping and shortening like any letter. Drawn from formulas, once per size. */
 #define ICON0 0xE000
-enum { G_CROSS, G_CIRCLE, G_SQUARE, G_TRI, G_L1, G_R1, G_L2, G_R2, G_SEL, G_START, G_UD, G_LR, NICON };
+enum { G_CROSS, G_CIRCLE, G_SQUARE, G_TRI, G_L1, G_R1, G_L2, G_R2, G_SEL, G_UD, G_LR, NICON };
 typedef struct { int size, w, h; unsigned char *body, *mark; } Icon;      /* two layers, each with its colour */
 static Icon icons[NICON][4];
-static const uint32_t markcol[NICON] = { 0x8EAAF7, 0xF0707C, 0xE58FD0, 0x4FD0A8, C_TEXT, C_TEXT, C_TEXT, C_TEXT, C_TEXT, C_TEXT, C_TEXT, C_TEXT };
+static const uint32_t markcol[NICON] = { 0x8EAAF7, 0xF0707C, 0xE58FD0, 0x4FD0A8, C_TEXT, C_TEXT, C_TEXT, C_TEXT, C_TEXT, C_TEXT, C_TEXT };
 #define BODYCOL 0x2C3243
 
 static float seg(float x, float y, float ax, float ay, float bx, float by)
@@ -193,7 +226,7 @@ static float tri(float x, float y, float s, float dir)      /* small filled arro
 
 static Icon *icon(int k, int text)
 {
-    static const char *const label[NICON] = { 0, 0, 0, 0, "L1", "R1", "L2", "R2", "SELECT", "START" };
+    static const char *const label[NICON] = { 0, 0, 0, 0, "L1", "R1", "L2", "R2", "SELECT" };
     int i, x, y, size = text * 4 / 3;
     Icon *c = NULL;
     for (i = 0; i < 4; i++) if (icons[k][i].size == size) return &icons[k][i];

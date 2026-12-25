@@ -18,12 +18,12 @@ UPDATE_REPO ?= icyreimu/CellTV
 FFMPEG  ?= $(CURDIR)/deps/ffmpeg-ps3
 MBEDTLS ?= $(CURDIR)/deps/mbedtls
 B       := $(BUILDDIR)
-FLAGS   := -O2 -Wall -Wno-unused-function -Wno-format-truncation -mcpu=cell $(MACHDEP) -fno-strict-aliasing -D_GNU_SOURCE \
+FLAGS   := -O2 -Wall -Wno-format-truncation -mcpu=cell $(MACHDEP) -fno-strict-aliasing -D_GNU_SOURCE \
            -DAPPID_STR='"$(APPID)"' -DUPDATE_REPO='"$(UPDATE_REPO)"' -DMBEDTLS_CONFIG_FILE='"mbedtls_celltv.h"' -Isrc -I$(MBEDTLS)/include -I$(FFMPEG)/include $(LIBPSL1GHT_INC)
 SRC     := $(wildcard src/*.c)
 OBJ     := $(SRC:src/%.c=$(B)/%.o) $(B)/cacert_pem.o $(B)/font_ttf.o
 TLSOBJ  := $(patsubst $(MBEDTLS)/library/%.c,$(B)/tls/%.o,$(wildcard $(MBEDTLS)/library/*.c))
-LIBS    := -L$(FFMPEG)/lib -lavformat -lavcodec -lavutil -lvdec -lnet -lnetctl -lsysmodule -lrsx -lgcm_sys -laudio -lio -lsysutil -lrt -llv2 -lm
+LIBS    := -L$(FFMPEG)/lib -lavformat -lavcodec -lavutil -lvdec -lnet -lsysmodule -lrsx -lgcm_sys -laudio -lio -lsysutil -lrt -llv2 -lm
 
 .PHONY: all clean extra release
 .SECONDARY:
@@ -34,7 +34,7 @@ extra:
 	mkdir -p $(PKGFILES)/USRDIR && cp LICENSE NOTICE.md $(PKGFILES)/USRDIR/
 $(B)/%.o: src/%.c src/celltv.h | $(B)/tls
 	$(CC) $(FLAGS) -c $< -o $@
-$(B)/tls/%.o: $(MBEDTLS)/library/%.c | $(B)/tls
+$(B)/tls/%.o: $(MBEDTLS)/library/%.c src/mbedtls_celltv.h | $(B)/tls
 	$(CC) $(FLAGS) -c $< -o $@
 $(B)/cacert_pem.c: data/cacert.pem | $(B)/tls
 	$(call embed,cacert_pem)
@@ -49,7 +49,10 @@ data/font.ttf data/cacert.pem: ;
 define embed
 	{ echo "const unsigned char $(1)[] __attribute__((aligned(16))) = {"; od -v -An -tx1 $< | sed 's/ \([0-9a-f][0-9a-f]\)/0x\1,/g'; echo "}; const unsigned int $(1)_size = sizeof $(1);"; } > $@
 endef
-$(B)/celltv.elf: $(OBJ) $(TLSOBJ)
+# as a library, so that only what is needed gets into the program
+$(B)/libtls.a: $(TLSOBJ)
+	rm -f $@ && $(AR) rcs $@ $^
+$(B)/celltv.elf: $(OBJ) $(B)/libtls.a
 	$(CC) $(MACHDEP) $^ $(LIBS) -o $@
 $(B)/celltv.self: $(B)/celltv.elf
 clean:
