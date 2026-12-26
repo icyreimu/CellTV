@@ -9,7 +9,7 @@
 #include <stddef.h>
 
 #define APP_NAME    "CellTV"
-#define APP_VERSION "0.3.1"
+#define APP_VERSION "0.3.2"
 
 /* ---- platform (plat_ps3.c / plat_host.c) ---- */
 typedef struct Mutex Mutex;
@@ -49,12 +49,22 @@ int   http_peek(Http *h, char *b, int n);  /* what comes next, without taking it
 int64_t http_size(Http *h);                  /* total size or 0 */
 int   http_seekable(Http *h);
 const char *http_url(Http *h);                /* after redirects */
+int64_t http_time(Http *h);                  /* the server's clock now, in microseconds since 1970, or 0 */
+int64_t days_of(int year, int month, int day);  /* since 1970 */
 void  http_close(Http *h);
 void  http_tidy(int all);                    /* closes connections nobody used again; now and then, and at the end */
 void  url_resolve(char *out, size_t osz, const char *base, const char *loc);
 void  url_encode(char *dst, size_t dsz, const char *src);
 /* "http://x/y|User-Agent=z&Referer=w" -> url + header block */
 void  url_split_headers(const char *spec, char *url, size_t usz, char *hdr, size_t hsz);
+
+/* ---- dash.c: DASH, as HLS playlists ---- */
+typedef struct Dash Dash;
+/* h: the answer with the list, which this closes. headers must stay. On failure returns NULL and writes a readable reason. */
+Dash *dash_open(const char *url, const char *headers, Http *h, volatile int *abort_flag, char *err, size_t errsz);
+int   dash_has(const Dash *d, int sound);     /* 0: is there a picture? 1: is there sound? */
+char *dash_list(Dash *d, int sound);          /* the playlist as it is now, to be freed; NULL if the server is gone */
+void  dash_close(Dash *d);
 
 /* ---- json.c: small tolerant reader ---- */
 /* Calls cb for every object that is an element of the outermost array (or, for an outermost
@@ -144,7 +154,7 @@ int   icons_poll(int on);
 /* The addresses (or NULL) of the rows on the screen, and after the first nvis those that come next. */
 void  icons_view(const char *const *url, int n, int nvis, IconView *out);
 void  icons_pause(int on);                   /* no downloads while something plays */
-void  icons_refresh(void);                   /* forget them all */
+void  icons_refresh(void);                   /* download all again; the old ones stay until then */
 void  icons_stop(void);                      /* at the end of the program: waits, but not for long */
 
 /* ---- player.c ---- */

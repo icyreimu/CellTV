@@ -129,15 +129,63 @@ READY = {id(o): json.dumps(o).encode() for o in API.values()}     # so that test
 # ---- free channels: name, address ----
 FREE = [('Forwarded', '/go/relinker.htm?cont=1&output=7'), ('Forwarded, several versions', '/go/relinker.htm?cont=2'), ('Several versions', '/cdn/apart/master.m3u8'),
         ('DASH and HLS', '/cdn/a.isml/manifest.mpd'), ('DASH and HLS, other name', '/cdn/b/channel.mpd?sec=1'), ('DASH and HLS, other folder', '/cdn/DASH/c/live.mpd'),
-        ('DASH only', '/cdn/d/channel.mpd'), ('Not in this country', '/go/relinker.htm?cont=3'), ('A web page', '/cdn/page'), ('A forwarded stream', '/go/relinker.htm?cont=4'),
-        ('A forwarded film', '/go/relinker.htm?cont=5'), ('Gone', '/cdn/gone.m3u8'), ('Refused', '/cdn/refused')]
+        ('DASH, numbered', '/dash/number/live.mpd'), ('DASH, by time', '/dash/time.isml/manifest.mpd'), ('DASH, in parts', '/dash/parts/live.mpd'), ('DASH, forwarded', '/go/relinker.htm?cont=6'),
+        ('DASH, a film', '/dash/film/film.mpd'), ('DASH, copy-protected', '/dash/locked/live.mpd'), ('DASH, HEVC only', '/dash/hevc/live.mpd'), ('DASH, empty', '/cdn/d/channel.mpd'), ('Not in this country', '/go/relinker.htm?cont=3'), ('A web page', '/cdn/page'), ('A forwarded stream', '/go/relinker.htm?cont=4'),
+        ('A forwarded film', '/go/relinker.htm?cont=5'), ('With advertisements', '/go/relinker.htm?cont=7'), ('Gone', '/cdn/gone.m3u8'), ('Refused', '/cdn/refused')]
 FREE += [('Channel %d' % i, '/go/relinker.htm?cont=%d' % (i % 2 + 1)) for i in range(len(FREE), 38)]
 CDN = 'https://localhost:8443'
-GO = {'1': CDN + '/cdn/whole/live.m3u8?token=a%2Fb', '2': CDN + '/cdn/apart/master.m3u8', '3': CDN + '/cdn/video_no_available.mp4', '4': CDN + '/live/viewer/x/106.ts', '5': CDN + '/film.mp4'}
+GO = {'1': CDN + '/cdn/whole/live.m3u8?token=a%2Fb', '2': CDN + '/cdn/apart/master.m3u8', '3': CDN + '/cdn/video_no_available.mp4', '4': CDN + '/live/viewer/x/106.ts', '5': CDN + '/film.mp4', '6': CDN + '/dash/number/live.mpd?token=1&other=2', '7': CDN + '/cdn/v1/master/12ab/channel/Live.m3u8?ads.name=%7BNAME%7D&ads.id=1'}
 def free_list(): return ('#EXTM3U\n' + ''.join('#EXTINF:-1 group-title="Free" tvg-logo="%s/logo/%d.png",%s\n%s%s\n' % (CDN, i, n, 'http://127.0.0.1:8099' if a.startswith('/go/') else CDN, a) for i, (n, a) in enumerate(FREE))).encode()
 VERSIONS = '#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="low",NAME="it",DEFAULT=YES,URI="bad.m3u8"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="best",NAME="second, with a comma",URI="bad.m3u8"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="best",NAME="it",DEFAULT=YES,AUTOSELECT=YES,URI="sound.m3u8"\n' + ''.join('#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=9%s,BANDWIDTH=%s,RESOLUTION=%s,CODECS="%s,mp4a.40.2",AUDIO="%s"\n%s\n' % (b, b, r, c, a, u) for b, r, c, a, u in (
     ('800000', '640x360', 'avc1.4d401e', 'low', 'low1.m3u8'), ('1800000', '960x540', 'avc1.4d401f', 'low', 'low2.m3u8'), ('4000000', '1280x720', 'avc1.64001f', 'best', 'picture.m3u8'),
     ('5000000', '1920x1080', 'hvc1.1.6.L120.90', 'best', 'hevc.m3u8'), ('9000000', '3840x2160', 'avc1.640033', 'best', 'uhd.m3u8')))
+def shifted(b, more):
+    """An MP4 piece whose time is moved: in the box tfdt, and in sidx."""
+    b = bytearray(b)
+    for box in (b'tfdt', b'sidx'):
+        i = b.find(box)
+        while i >= 0:
+            at = i + (8 if box == b'tfdt' else 16); old = b[i + 4]; f = '>Q' if old else '>I'
+            struct.pack_into(f, b, at, (struct.unpack_from(f, b, at)[0] + more) % (1 << (64 if old else 32))); i = b.find(box, i + 4)
+    return bytes(b)
+
+# DASH as live channels send it. The 60 seconds of cmaf/ go round, with times that run on.
+V_SCALE, A_SCALE = 12800, 48000
+def dash(kind):
+    now = time.time(); q = lambda t: time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(t)) + '.%03dZ' % (t % 1 * 1000)
+    head = lambda born, more='', update=4: '<?xml version="1.0" encoding="utf-8"?>\n<!-- made up & only for tests > -->\n<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" availabilityStartTime="%s" publishTime="%s" minimumUpdatePeriod="PT%dS" minBufferTime="PT12S" timeShiftBufferDepth="PT1H0M0S" %s>\n' % (q(born), q(now // 4 * 4), update, more)
+    lock = '<ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc" cenc:default_KID="0"/>' if kind == 'locked' else ''
+    codec = 'hvc1.1.6.L120.90' if kind == 'hevc' else 'avc1.64001f'
+    def sets(v, a): return ('<AdaptationSet id="0" mimeType="video/mp4" segmentAlignment="true">%s\n%s<Representation id="uhd" bandwidth="9000000" width="3840" height="2160" codecs="avc1.640033"/>\n'
+        '<Representation id="best" bandwidth="4000000" width="1280" height="720" codecs="%s"></Representation><Representation id="low" bandwidth="400000" width="640" height="360" codecs="%s"/></AdaptationSet>\n'
+        '<AdaptationSet contentType="audio" lang="it"><Representation id="best" mimeType="audio/mp4" bandwidth="96000" codecs="mp4a.40.2" audioSamplingRate="48000"><AudioChannelConfiguration value="2"/>%s</Representation></AdaptationSet>\n'
+        '<AdaptationSet contentType="audio" lang="en"><Representation id="other" mimeType="audio/mp4" bandwidth="196000" codecs="mp4a.40.2">%s</Representation></AdaptationSet>\n'
+        '<AdaptationSet mimeType="application/ttml+xml"><Representation id="text" bandwidth="1"/></AdaptationSet>') % (lock, v, codec, codec, a, a)
+    if kind in ('number', 'locked', 'hevc'):
+        t = '<SegmentTemplate timescale="%d" duration="%d" startNumber="1" media="$RepresentationID$/n-%s-$Number%%09d$.mp4" initialization="$RepresentationID$/n-%s-init.mp4"/>'
+        return head(1700000000, 'suggestedPresentationDelay="PT20S"') + '<Period id="1" start="PT0S">' + sets(t % (V_SCALE, V_SCALE * 4, 'v', 'v'), t % (A_SCALE, A_SCALE * 4, 'a', 'a')) + '</Period></MPD>'
+    if kind == 'time.isml':          # times since 1970, several pieces of equal length in one line, the oldest first
+        n = int(now / 4); first = n - 100
+        t = lambda k, scale: '<SegmentTemplate timescale="%d" media="QualityLevels($Bandwidth$)/t-%s-$Time$.mp4" initialization="$RepresentationID$/t-%s-init.mp4"><SegmentTimeline><S t="%d" d="%d" r="%d"/><S d="%d"/></SegmentTimeline></SegmentTemplate>' % (scale, k, k, first * 4 * scale, scale * 4, n - first - 2, scale * 4)
+        return head(0, '', 2) + '<BaseURL>dash/</BaseURL><Period start="PT0S">' + sets(t('v', V_SCALE), t('a', A_SCALE)) + '</Period></MPD>'
+    o = head(1700000000); born = 1700000000                  # a new period every 40 seconds, whose times begin anywhere
+    for k in range(int((now - born) / 40) - 3, int((now - born) / 40) + 1):
+        n = int(min(10, (now - born - k * 40) / 4)); zero = k % 7 * 100
+        if not n: continue
+        t = lambda c, scale: '<SegmentTemplate timescale="%d" presentationTimeOffset="%d" startNumber="%d" media="p%d-%s-$Number$.mp4" initialization="n-%s-init.mp4"><SegmentTimeline><S t="%d" d="%d"%s/></SegmentTimeline></SegmentTemplate>' % (scale, zero * scale, 5, k, c, c, zero * scale, 4 * scale, ' r="%d"' % (n - 1) if n > 1 else '')
+        o += '<Period id="%d" start="PT%dS"%s>' % (k, k * 40, ' duration="PT40S"' if n == 10 else '') + sets(t('v', V_SCALE), t('a', A_SCALE)) + '</Period>'
+    return o + '</MPD>'
+def dash_piece(name):
+    """n-v-000000012.mp4, t-a-Time.mp4 or pPERIOD-v-Number.mp4"""
+    how, c, n = name[:-4].split('-'); scale = V_SCALE if c == 'v' else A_SCALE
+    if n == 'init': return open(D + 'cmaf/%s.mp4' % c, 'rb').read()
+    n = int(n)
+    if how == 'n': n -= 1; at = n * 4; late = 1700000000 + at + 4
+    elif how == 't': at = n // scale; n = at // 4; late = at + 4
+    else: k = int(how[1:]); n -= 5; at = k % 7 * 100 + n * 4; late = 1700000000 + k * 40 + n * 4 + 4; n += k * 10
+    if time.time() < late or time.time() > late + 3600: return None
+    return shifted(open(D + 'cmaf/%s%d.m4s' % (c, n % 15), 'rb').read(), (at - n % 15 * 4) * scale)
+
 def pieces(first, name, count, seconds=4):
     """A live playlist: the last six of an endless row of pieces."""
     n = int(time.time() / seconds); o = '#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:%d\n' % (n - 6)
@@ -212,6 +260,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def cdn(self, p):
         hls = 'application/vnd.apple.mpegurl'
+        if '..' in p: return self.empty(400)
+        if p == 'v1/master/12ab/channel/Live.m3u8': return self.send(b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n../../../manifest/12ab/channel/7f-7f/0.m3u8\n', hls)
+        if p == 'v1/manifest/12ab/channel/7f-7f/0.m3u8': return self.send(pieces('', '../../../../segment/./v%d.ts', 15), hls)
         if p in ('apart/master.m3u8', 'a.isml/index.m3u8', 'b/channel.m3u8'): return self.send(VERSIONS.encode(), hls)
         if p in ('whole/live.m3u8', 'HLS/c/live.m3u8'): return self.send(pieces('', 'v%d.ts', 15), hls)
         if p.endswith('/picture.m3u8'): return self.send(pieces('v.mp4', 'v%d.m4s', 15), hls)
@@ -245,6 +296,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.empty(403)
             elif p == '/free.m3u': return self.send(free_list(), 'audio/x-mpegurl')
             elif p == '/go/relinker.htm' and self.server.server_port == 8099: return self.empty(302, Location=GO[q['cont']])
+            elif p.startswith('/dash/') and self.server.server_port == 8443:
+                kind = p.split('/')[2]
+                if kind == 'film': return self.file(D + p[1:]) if os.path.isfile(D + p[1:]) else self.empty(404)
+                if p.endswith('.mpd'): return self.send(dash(kind).encode(), 'application/dash+xml')
+                b = dash_piece(p.split('/')[-1]) if '/low/' not in p and '/other/' not in p else None
+                return self.send(b, 'video/mp4') if b else self.empty(404)
             elif p.startswith('/logo/'): return self.send(logo(int(p[6:].split('.')[0]), 200))
             elif p.startswith('/cdn/') and self.server.server_port == 8443: return self.cdn(p[5:])
             elif p == '/real/live.ts': return self.live('live.ts')

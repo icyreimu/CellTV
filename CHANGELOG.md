@@ -1,5 +1,15 @@
 # Changes
 
+## 0.3.2
+
+Plays DASH channels (.mpd), and more channels with inserted advertisements. Reloading keeps the icons.
+
+- Plays channels sent as DASH, with one picture and one sound: the best picture that the PS3 can decode, and
+  the first language. Copy-protected ones still do not play, and CellTV says so.
+- Channels whose playlists use addresses with `../` now play. Before, the server answered with error 400.
+- If a server breaks off a secure connection right at the start, CellTV tries once more.
+- **Reload channels** downloads the icons again, but keeps showing the old ones until the new ones are there.
+
 ## 0.3.1
 
 More free channels play: those behind forwarding addresses, and those with separate sound. Icons load further ahead.

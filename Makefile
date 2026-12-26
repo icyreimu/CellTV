@@ -34,6 +34,8 @@ extra:
 	mkdir -p $(PKGFILES)/USRDIR && cp LICENSE NOTICE.md $(PKGFILES)/USRDIR/
 $(B)/%.o: src/%.c src/celltv.h | $(B)/tls
 	$(CC) $(FLAGS) -c $< -o $@
+# it calculates with numbers from strangers, which may be absurd: let them wrap around
+$(B)/dash.o: FLAGS += -fwrapv
 $(B)/tls/%.o: $(MBEDTLS)/library/%.c src/mbedtls_celltv.h | $(B)/tls
 	$(CC) $(FLAGS) -c $< -o $@
 $(B)/cacert_pem.c: data/cacert.pem | $(B)/tls

@@ -18,14 +18,13 @@ CellTV contains no channels. You add your own provider or playlist; use only sou
 - Channel icons, if you switch them on in Settings. Only the ones on the screen and the next few pages are
   loaded, never while you watch, and they are kept on the hard drive (32 MB at most)
 - H.264 up to 1080p and MPEG-2 video; AAC, MP2, MP3, AC-3 and E-AC-3 sound, played in stereo
-- http and https, HLS, and logging in from a playlist link when the provider blocks the playlist
+- http and https, HLS, DASH, and logging in from a playlist link when the provider blocks the playlist
 - Updates from within the program
 
 It cannot play HEVC (H.265), 4K or 10-bit video: the console's decoder does not support them and its
 processor is far too slow to do it without one. There is no full TV guide, recording, catch-up, subtitles
-or choice of audio track, and DRM-protected channels do not play. Nor do channels that are only sent as DASH
-(`.mpd`); if the same server also has the channel as HLS, CellTV looks for that by itself. Some broadcasters
-only let viewers in their own country watch.
+or choice of audio track, and DRM-protected channels do not play. Some broadcasters only let viewers in
+their own country watch.
 
 ## Install
 

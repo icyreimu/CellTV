@@ -54,6 +54,7 @@ struct Http {
     /* the current request */
     int flags, status, seekable, chunked, chunk_done, first_chunk, keep;
     int64_t size, remain, chunk;      /* remain: -1 = until the connection closes */
+    int64_t date, dated;              /* the server's clock, and when it said so */
     volatile int *abort_flag;
     char *url;
     int bpos, blen;
@@ -323,7 +324,9 @@ static void session_keep(Http *h)
     mutex_unlock(g_lock);
 }
 
-static int tls_connect(Http *h, char *err, size_t esz)
+/* Returns -2 if the server broke off and a second try makes sense. That one does not offer to go on with an
+ * earlier session (plain), in case the server did not like that. */
+static int tls_connect(Http *h, int plain, char *err, size_t esz)
 {
     int r;
     if (!tls_ready()) { snprintf(err, esz, "Secure connections (https) are not available on this console."); return -1; }
@@ -331,7 +334,7 @@ static int tls_connect(Http *h, char *err, size_t esz)
     h->tls = 1; h->verified = (h->flags & HTTP_STRICT) || !net_insecure;
     if (mbedtls_ssl_setup(&h->ssl, h->verified ? &g_conf_strict : &g_conf_loose) ||
         mbedtls_ssl_set_hostname(&h->ssl, h->host)) { snprintf(err, esz, "Out of memory."); return -1; }
-    session_use(h);
+    if (!plain) session_use(h);
     mbedtls_ssl_set_bio(&h->ssl, h, bio_send, bio_recv, NULL);
     while ((r = mbedtls_ssl_handshake(&h->ssl)) != 0) {
         if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE) {
@@ -341,7 +344,7 @@ static int tls_connect(Http *h, char *err, size_t esz)
                 snprintf(err, esz, "The certificate of \"%.80s\" looks out of date. Check the date and time on your PS3.", h->host);
             else if (r == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED)
                 snprintf(err, esz, "The certificate of \"%.80s\" is not trusted.", h->host);
-            else snprintf(err, esz, "Secure connection to \"%.80s\" failed (-0x%x).", h->host, -r);
+            else { snprintf(err, esz, "Secure connection to \"%.80s\" failed (-0x%x).", h->host, -r); return -2; }
             return -1;
         }
         if (wait_io(h, r == MBEDTLS_ERR_SSL_WANT_WRITE)) { snprintf(err, esz, "\"%.80s\" did not answer in time.", h->host); return -1; }
@@ -465,22 +468,57 @@ static size_t put_path(char *o, size_t osz, const char *p)
     return n;
 }
 
+/* Takes /./ and /../ out of an address. Servers refuse them. */
+static void tidy_path(char *url)
+{
+    char *path = strstr(url, "://"), *r, *w, *end;
+    if (!path) return;
+    path += 3; path += strcspn(path, "/?#"); end = path + strcspn(path, "?#");
+    for (r = w = path; r < end; ) {                         /* r and w are at a slash, or at the end */
+        size_t n = strcspn(r + 1, "/?#");
+        int up = n == 2 && r[1] == '.' && r[2] == '.', stay = n == 1 && r[1] == '.', last = r + 1 + n >= end;
+        if (up) while (w > path && *--w != '/') ;
+        if (up || stay) { if (last) *w++ = '/'; }
+        else { memmove(w, r, n + 1); w += n + 1; }
+        r += n + 1;
+    }
+    memmove(w, end, strlen(end) + 1);
+}
+
+/* The address that loc means on the page base */
 void url_resolve(char *out, size_t osz, const char *base, const char *loc)
 {
     const char *hostp, *pathp;
-    if (strstr(loc, "://") && strcspn(loc, "/?#") > 3) { snprintf(out, osz, "%s", loc); return; }
+    if (strstr(loc, "://") && strcspn(loc, "/?#") > 3) { snprintf(out, osz, "%s", loc); tidy_path(out); return; }
     hostp = strstr(base, "://") + 3;
     pathp = hostp + strcspn(hostp, "/?#");
     if (loc[0] == '/' && loc[1] == '/') snprintf(out, osz, "%.*s%s", (int)(hostp - 2 - base), base, loc);
     else if (loc[0] == '/') snprintf(out, osz, "%.*s%s", (int)(pathp - base), base, loc);
+    else if (loc[0] == '?') snprintf(out, osz, "%.*s%s", (int)(pathp + strcspn(pathp, "?#") - base), base, loc);
     else {
         const char *q = pathp + strcspn(pathp, "?#");
         while (q > pathp && q[-1] != '/') q--;
         snprintf(out, osz, "%.*s%s%s", (int)(q - base), base, q == pathp ? "/" : "", loc);
     }
+    tidy_path(out);
 }
 
 /* Reads the rest of a short answer nobody wants, so that the connection can be used again. */
+int64_t days_of(int y, int m, int d)
+{
+    if (m < 1 || m > 12 || y < 1970 || y > 9999) return 0;
+    y -= m < 3; m += m < 3 ? 9 : -3;                       /* years that begin in March */
+    return y * 365LL + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + d - 1 - 719468;
+}
+/* Fri, 25 Dec 2026 23:19:31 GMT */
+static int64_t parse_date(const char *s)
+{
+    static const char names[] = "JanFebMarAprMayJunJulAugSepOctNovDec"; char m[4]; const char *k; int d, y, h, mi, se;
+    if (sscanf(s, "%*[^,], %d %3s %d %d:%d:%d", &d, m, &y, &h, &mi, &se) != 6 || !(k = strstr(names, m))) return 0;
+    return (days_of(y, (int)(k - names) / 3 + 1, d) * 86400 + h * 3600 + mi * 60 + se) * 1000000LL;
+}
+int64_t http_time(Http *h) { return h->date ? h->date + now_us() - h->dated : 0; }
+
 static void finish(Http *h)
 {
     char skip[2048]; int left = 65536, r;
@@ -501,7 +539,7 @@ Http *http_open(const char *url0, const char *headers, int64_t off, int64_t end,
         Url u;
         size_t n;
         int64_t clen;
-        int code, ranges, gz, close_after, reused, fresh; int64_t asked;
+        int code, ranges, gz, close_after, reused, fresh, second, age; int64_t asked;
         if (parse_url(url, &u)) { snprintf(err, esz, "This is not a valid web address."); goto fail; }
         if ((flags & HTTP_STRICT) && !u.tls) { snprintf(err, esz, "The server tried to switch to an insecure connection."); goto fail; }
 
@@ -521,7 +559,7 @@ Http *http_open(const char *url0, const char *headers, int64_t off, int64_t end,
         if (headers && strlen(headers) < 4000) n += snprintf(req + n, 16384 - n, "%s", headers);
         n += snprintf(req + n, 16384 - n, "\r\n");
 
-        fresh = 0;
+        fresh = second = 0;
 again:
         asked = now_us();
         h = fresh ? NULL : idle_take(u.host, u.port, u.tls, (flags & HTTP_STRICT) || !net_insecure);
@@ -533,8 +571,12 @@ again:
         }
         h->flags = flags; h->abort_flag = abort_flag; h->patience = flags & HTTP_QUICK ? QUICK_ANSWER : PATIENCE;
         h->status = h->seekable = h->chunked = h->chunk_done = h->keep = h->bpos = h->blen = 0;
-        h->size = h->chunk = 0; h->first_chunk = 1;
-        if (!reused && (tcp_connect(h, err, esz) || (u.tls && tls_connect(h, err, esz)))) { if (status) *status = -1; goto fail; }
+        h->size = h->chunk = h->date = age = 0; h->first_chunk = 1;
+        if (!reused) {
+            int c = tcp_connect(h, err, esz) ? -1 : u.tls ? tls_connect(h, second, err, esz) : 0;
+            if (c == -2 && !second && !aborted(h)) { hang_up(h); h = NULL; second = fresh = 1; goto again; }
+            if (c) { if (status) *status = -1; goto fail; }
+        }
 
         if (raw_write(h, req, n) || read_line(h, line, 8192) < 0) {
             /* a waiting connection can be closed by the server at the very moment it is used again;
@@ -559,6 +601,8 @@ again:
                 else if (!strcasecmp(line, "Transfer-Encoding")) h->chunked = strcasestr(v, "chunked") != NULL;
                 else if (!strcasecmp(line, "Location")) url_resolve(next, 4096, url, v);
                 else if (!strcasecmp(line, "Accept-Ranges")) ranges = strcasestr(v, "bytes") != NULL;
+                else if (!strcasecmp(line, "Date")) { h->date = parse_date(v); h->dated = now_us(); }
+                else if (!strcasecmp(line, "Age")) age = atoi(v);
                 else if (!strcasecmp(line, "Content-Encoding")) gz = strcasestr(v, "gzip") != NULL;
                 else if (!strcasecmp(line, "Connection")) { if (strcasestr(v, "close")) close_after = 1; else if (strcasestr(v, "keep-alive")) close_after = 0; }
                 else if (!strcasecmp(line, "Content-Range")) { char *sl = strchr(v, '/'); ranges = 1; if (sl && isdigit((unsigned char)sl[1])) h->size = strtoll(sl + 1, NULL, 10); }
@@ -566,7 +610,7 @@ again:
             if (code < 100 || code >= 200) break;                /* otherwise the real answer follows */
             if (read_line(h, line, 8192) < 0) { snprintf(err, esz, "\"%.80s\" did not answer.", u.host); goto fail; }
         }
-        h->status = code;
+        h->status = code; if (h->date) h->date += age * 1000000LL;
         h->remain = h->chunked ? -1 : code == 204 || code == 304 ? 0 : clen;
         h->keep = (flags & HTTP_KEEP) && !close_after && (h->chunked || h->remain >= 0);
         if (code >= 300 && code < 400 && next[0]) {
@@ -591,6 +635,7 @@ again:
         h->seekable = ranges && h->size > 0;
         h->url = url;
         free(req); free(line); free(next);
+        err[0] = 0;                                    /* from a first try */
         return h;
     }
     snprintf(err, esz, "The server keeps redirecting.");

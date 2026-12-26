@@ -35,7 +35,7 @@ static struct Icons {
     Thread *t[THREADS]; volatile int quit, done[THREADS];
     volatile int stop[THREADS];        /* give up what the thread is doing */
     Shrinker *shr;
-    int ready, rewrite, broken;        /* ready: the index was read. broken: the file cannot be written */
+    int ready, broken;                 /* ready: the index was read. broken: the file cannot be written */
     /* what the screen shows, and after nvis what it would show next */
     uint64_t want[ICONS_MAX]; char url[ICONS_MAX][ICON_URL]; int nwant, nvis; int64_t moved;
     uint64_t busy[THREADS]; int64_t since[THREADS];
@@ -43,6 +43,7 @@ static struct Icons {
     Tile *tile; uint64_t key[TILES]; int64_t at[TILES]; uint32_t used[TILES], tick; uint8_t unsaved[TILES];
     /* the file: tile number i belongs to saved[i]. map finds a key: number + 1, or 0 */
     FILE *data, *index; uint64_t saved[SAVED]; uint16_t map[SAVED * 2]; uint32_t next;
+    uint8_t old[SAVED];                /* still shown, but to be downloaded again */
     struct { uint64_t key; int64_t until; } skip[SKIPS]; int nskip;      /* not asked again before that time */
     struct { unsigned host; int fails, down; int64_t until; } host[HOSTS]; unsigned asks[THREADS];      /* the server a thread is asking */
     volatile int news;                 /* counts tiles that arrived for the screen */
@@ -130,12 +131,13 @@ static uint64_t next_job(int me, char *url, int *rec)
     I->busy[me] = 0;
     for (i = 0; i < I->nwant && !k; i++) {
         uint64_t q = I->want[i]; int r;
-        if (!q || in_memory(q) >= 0) continue;
+        if (!q) continue;
+        r = in_file(q);
+        if (in_memory(q) >= 0 && (me == FILE_THREAD || r < 0 || !I->old[r])) continue;
         for (j = 0; j < THREADS && I->busy[j] != q; j++) ;
         if (j < THREADS) continue;                   /* another thread is at it */
-        r = in_file(q);
         if (me == FILE_THREAD) { if (r >= 0) { k = q; *rec = r; } }
-        else if (r < 0 && I->ready && !paused && now - I->moved > REST && I->skip[skip_at(q)].until <= now && !host_rests(I->url[i], now)) { k = q; strcpy(url, I->url[i]); I->asks[me] = host_of(url); }
+        else if ((r < 0 || I->old[r]) && I->ready && !paused && now - I->moved > REST && I->skip[skip_at(q)].until <= now && !host_rests(I->url[i], now)) { k = q; strcpy(url, I->url[i]); I->asks[me] = host_of(url); }
     }
     if (k) { I->busy[me] = k; I->since[me] = now; I->stop[me] = 0; }
     mutex_unlock(I->m);
@@ -144,18 +146,21 @@ static uint64_t next_job(int me, char *url, int *rec)
 
 static void keep(uint64_t k, const uint32_t *pix, int unsaved)
 {
-    int i, t = -1;
+    int i, t;
     mutex_lock(I->m);
-    if (in_memory(k) < 0) {
+    t = in_memory(k);
+    if (t < 0 || unsaved) {
         /* the one not seen for the longest time makes room; never one that is on the screen */
-        for (i = 0; i < TILES; i++) {
+        for (i = t < 0 ? 0 : TILES; i < TILES; i++) {
             if (!I->key[i]) { t = i; break; }
             if ((t < 0 || I->used[i] < I->used[t]) && !I->unsaved[i] && wanted(I->key[i]) < 0) t = i;
         }
         if (t >= 0) {
             int w = wanted(k);
             memcpy(I->tile[t].pix, pix, sizeof I->tile[t].pix);
-            I->key[t] = k; I->at[t] = now_us(); I->used[t] = I->tick; I->unsaved[t] = unsaved && !I->broken;
+            if (I->key[t] != k) I->at[t] = now_us();
+            I->key[t] = k; I->used[t] = I->tick; I->unsaved[t] = unsaved && !I->broken;
+            if (unsaved && (i = in_file(k)) >= 0) I->old[i] = 0;
             if (w >= 0 && w < I->nvis) I->news++;
         }
     }
@@ -196,12 +201,12 @@ static int read_tile(int rec, uint64_t k, Tile *t)
 /* Saves one tile that is only in memory so far. Returns 0 when there is none. */
 static int save_one(Tile *t)
 {
-    int i, bad, was; uint32_t rec; uint64_t k = 0;
+    int i, bad, again; uint32_t rec; uint64_t k = 0;
     if (I->broken) return 0;
     mutex_lock(I->m);
     for (i = 0; i < TILES && !k; i++) if (I->key[i] && I->unsaved[i]) { k = I->key[i]; memcpy(t, &I->tile[i], sizeof t->pix); }
-    rec = I->next; was = I->saved[rec] != 0;
-    if (k && was) { I->saved[rec] = 0; map_all(); }          /* its place is about to be taken */
+    again = k ? in_file(k) : -1; rec = again >= 0 ? (uint32_t)again : I->next;
+    if (k && again < 0 && I->saved[rec]) { I->saved[rec] = 0; map_all(); }          /* its place is about to be taken */
     mutex_unlock(I->m);
     if (!k) return 0;
     t->key = k; t->check = checksum(t); memset(t->spare, 0, sizeof t->spare);
@@ -210,7 +215,7 @@ static int save_one(Tile *t)
     if (bad) { I->broken = 1; memset(I->unsaved, 0, sizeof I->unsaved); }
     else {
         i = in_memory(k); if (i >= 0) I->unsaved[i] = 0;
-        if (in_file(k) < 0) { I->saved[rec] = k; map_add(rec); I->next = (rec + 1) % SAVED; }
+        if (in_file(k) < 0) { I->saved[rec] = k; I->old[rec] = 0; map_add(rec); I->next = (rec + 1) % SAVED; }
     }
     mutex_unlock(I->m);
     if (bad) LOG("icons: cannot write the file. Is the hard drive full?");
@@ -224,7 +229,6 @@ static void file_loop(void *arg)
     open_file();
     while (t && !I->quit) {
         int rec; uint64_t k;
-        if (I->rewrite) { I->rewrite = 0; write_head(); write_at(I->index, sizeof(Head), I->saved, sizeof I->saved); }
         k = next_job(FILE_THREAD, NULL, &rec);
         if (!k) { if (!save_one(t)) sleep_us(paused ? 60000 : 20000); continue; }
         if (read_tile(rec, k, t)) { keep(k, t->pix, 0); I->loaded++; }
@@ -335,9 +339,9 @@ void icons_refresh(void)
 {
     if (!I) return;
     mutex_lock(I->m);
-    memset(I->key, 0, sizeof I->key); memset(I->unsaved, 0, sizeof I->unsaved); memset(I->saved, 0, sizeof I->saved); memset(I->map, 0, sizeof I->map);
+    memset(I->old, 1, sizeof I->old);          /* the ones there are stay until the new ones have arrived */
     memset(I->skip, 0, sizeof I->skip); I->nskip = 0; memset(I->host, 0, sizeof I->host);
-    I->next = 0; I->nwant = 0; I->rewrite = 1;
+    I->nwant = 0;
     mutex_unlock(I->m);
 }
 

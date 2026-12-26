@@ -43,6 +43,7 @@ static struct {
     int64_t seek; int seek_req;
     char headers[1024]; int pieces;
     Http *ready; char ready_url[4096];    /* already connected, for the first who asks for this address */
+    Dash *dash;                           /* the channel is DASH; FFmpeg gets playlists made here */
     AVCodecContext *actx; VDec *vd; AVBSFContext *bsf; int mpeg2;
     char vinfo[96], ainfo[96];
     /* sound */
@@ -58,8 +59,24 @@ static struct {
 /* ---- FFmpeg's network, see libavformat/celltvproto.c ---- */
 int celltv_net_aborted(void) { return P.abort; }
 static char g_neterr[256];
+typedef struct { Http *h; char *text; int n, at; char *url; } Net;         /* a connection, or a playlist made here */
+#define MADE_HERE "http://celltv.invalid/"
+static const char *const dash_url[2] = { MADE_HERE "picture.m3u8", MADE_HERE "sound.m3u8" };
+
+static void *net_new(Http *h, char *text, const char *url)
+{
+    Net *n = calloc(1, sizeof *n);
+    if (!n) { if (h) http_close(h); free(text); return NULL; }
+    n->h = h; n->text = text; n->n = text ? strlen(text) : 0; n->url = text ? strdup(url) : NULL;
+    return n;
+}
 void *celltv_net_open(const char *url, int64_t off, int64_t end, int64_t *size, int *seekable, int *status)
 {
+    if (P.dash && !strncmp(url, MADE_HERE, sizeof MADE_HERE - 1)) {
+        char *t = dash_list(P.dash, !strcmp(url, dash_url[1]));
+        *size = 0; *seekable = 0; *status = 0;
+        return t ? net_new(NULL, t, url) : NULL;
+    }
     /* a channel sent in short pieces (HLS) asks the same server again every few seconds */
     size_t n = strcspn(url, "?#"); Http *h;
     if (n > 5 && !strncasecmp(url + n - 5, ".m3u8", 5)) P.pieces = 1;
@@ -67,11 +84,18 @@ void *celltv_net_open(const char *url, int64_t off, int64_t end, int64_t *size, 
     else h = http_open(url, P.headers, off, end, P.pieces ? HTTP_KEEP : 0, &P.abort, status, g_neterr, sizeof g_neterr);
     if (h) { *size = http_size(h); *seekable = http_seekable(h); }
     else if (!P.abort) LOG("open failed: %s", g_neterr);
-    return h;
+    return h ? net_new(h, NULL, NULL) : NULL;
 }
-int celltv_net_read(void *h, unsigned char *b, int n) { return http_read(h, b, n); }
-void celltv_net_close(void *h) { http_close(h); }
-const char *celltv_net_url(void *h) { return http_url(h); }
+int celltv_net_read(void *x, unsigned char *b, int n)
+{
+    Net *f = x;
+    if (f->h) return http_read(f->h, b, n);
+    if (n > f->n - f->at) n = f->n - f->at;
+    memcpy(b, f->text + f->at, n); f->at += n;
+    return n;
+}
+void celltv_net_close(void *x) { Net *f = x; if (f->h) http_close(f->h); free(f->text); free(f->url); free(f); }
+const char *celltv_net_url(void *x) { Net *f = x; return f->h ? http_url(f->h) : f->url ? f->url : ""; }
 
 /* ---- queues ---- */
 static void q_clear(Queue *q)
@@ -459,6 +483,8 @@ static int attr(const char *l, const char *name, char *out, size_t osz)
 }
 
 #define ADDR 4096                      /* room for an address */
+/* a playlist with one picture and its sound: address of the sound, data rate, address of the picture */
+#define TWO_STREAMS "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"a\",DEFAULT=YES,URI=\"%s\"\n#EXT-X-STREAM-INF:BANDWIDTH=%ld,AUDIO=\"a\"\n%s\n"
 
 /* A playlist (t, which is changed) often offers several versions of a channel, some with the sound as a stream
  * of its own. FFmpeg would open them all, which is slow and can exceed the account's connection limit. Puts the
@@ -491,7 +517,7 @@ static char *best_version(char *t, const char *base, char *url)
         if (sound && attr(sound, "URI", v, sizeof v) && (out = malloc(2 * ADDR + 256))) {
             char a[ADDR];
             url_resolve(a, sizeof a, base, v);
-            snprintf(out, 2 * ADDR + 256, "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"a\",DEFAULT=YES,URI=\"%s\"\n#EXT-X-STREAM-INF:BANDWIDTH=%ld,AUDIO=\"a\"\n%s\n", a, most + 1, best);
+            snprintf(out, 2 * ADDR + 256, TWO_STREAMS, a, most + 1, best);
         } else snprintf(url, ADDR, "%s", best);
     }
     free(copy);
@@ -545,11 +571,18 @@ static int look_ahead(char *url, char **text, char *err, size_t esz)
     n = http_peek(h, first, sizeof first - 1); first[n > 0 ? n : 0] = 0;
     dash = strstr(first, "<MPD") || (strstr(first, "<?xml") && pl > 4 && !strncasecmp(url + pl - 4, ".mpd", 4));
     if (dash) {
-        /* Many servers offer the same channel as HLS under a similar name. */
         char try[ADDR], e[200]; const char *isml = strstr(url, ".isml/"), *dir = strstr(url, "/DASH/"); int i, base = (int)pl - 4;
-        http_close(h);
+        P.dash = dash_open(url, P.headers, h, &P.abort, err, esz);
+        if (P.dash) {
+            int v = dash_has(P.dash, 0), a = dash_has(P.dash, 1);
+            P.pieces = 1;
+            snprintf(url, ADDR, "%s", dash_url[!v]);
+            if (v && a && (*text = malloc(512))) snprintf(*text, 512, TWO_STREAMS, dash_url[1], 1L, dash_url[0]);
+            return 0;
+        }
+        /* some servers offer the same channel as HLS under a similar name */
         for (i = 0; i < 4 && !P.abort; i++) {
-            if (i < 2 && strncasecmp(url + base, ".mpd", 4)) continue;
+            if (i < 2 && (pl < 5 || strncasecmp(url + base, ".mpd", 4))) continue;
             if (i == 0) snprintf(try, sizeof try, "%.*s.m3u8%s", base, url, url + pl);
             else if (i == 1 && dir && dir < url + base) snprintf(try, sizeof try, "%.*s/HLS/%.*s.m3u8%s", (int)(dir - url), url, (int)(url + base - dir - 6), dir + 6, url + pl);
             else if (i > 1 && isml) snprintf(try, sizeof try, "%.*s/%s.m3u8%s", (int)(isml + 5 - url), url, i == 2 ? "index" : "", url + pl);
@@ -559,7 +592,6 @@ static int look_ahead(char *url, char **text, char *err, size_t esz)
             if (take_playlist(h, url, text)) { LOG("%s: DASH, but also HLS", h2); return 0; }
             http_close(h);
         }
-        snprintf(err, esz, "This channel is sent in the DASH format, which CellTV cannot play. Look for a version of it with an address ending in .m3u8.");
     } else if (strcasestr(first, "<html") || strcasestr(first, "<!doctype")) {
         http_close(h); snprintf(err, esz, "This address leads to a web page, not to a channel.");
     } else {
@@ -599,6 +631,7 @@ static AVFormatContext *open_input(const char *address, char *err, size_t esz)
     char *url = malloc(ADDR), *text = NULL; AVFormatContext *f = NULL; AVIOContext *pb = NULL; AVDictionary *o = NULL; Text t; int r;
     if (!url) { snprintf(err, esz, "Out of memory."); return NULL; }
     snprintf(url, ADDR, "%s", address); err[0] = 0;
+    dash_close(P.dash); P.dash = NULL;                       /* of the connection before */
     if (look_ahead(url, &text, err, esz) || P.abort || !(f = avformat_alloc_context())) goto out;
     f->interrupt_callback.callback = interrupted;
     f->probesize = P.live ? 2000000 : 5000000;
@@ -773,6 +806,7 @@ out:
     if (P.bsf) av_bsf_free(&P.bsf);
     if (P.actx) avcodec_free_context(&P.actx);
     if (f) avformat_close_input(&f);
+    dash_close(P.dash); P.dash = NULL;
     av_packet_free(&p);
 }
 

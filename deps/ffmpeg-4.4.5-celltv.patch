@@ -279,7 +279,7 @@ index 1b9f7d9..cec3122 100644
          if (pls != seek_pls) {
              /* set closest segment seq_no for playlists not handled above */
 diff --git a/libavformat/mov.c b/libavformat/mov.c
-index 6ec6ebf..83dfe02 100644
+index 6ec6ebf..173f630 100644
 --- a/libavformat/mov.c
 +++ b/libavformat/mov.c
 @@ -4844,6 +4844,20 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
@@ -303,6 +303,17 @@ index 6ec6ebf..83dfe02 100644
      // Find the next frag_index index that has a valid index_entry for
      // the current track_id.
      //
+@@ -4885,7 +4899,9 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+             dts = frag_stream_info->first_tfra_pts;
+             av_log(c->fc, AV_LOG_DEBUG, "found mfra time %"PRId64
+                     ", using it for dts\n", pts);
+-        } else if (frag_stream_info->sidx_pts != AV_NOPTS_VALUE) {
++        } else if (frag_stream_info->sidx_pts != AV_NOPTS_VALUE &&
++                   /* CellTV: tfdt is exact; see the next lines for what is wrong with sidx */
++                   frag_stream_info->tfdt_dts == AV_NOPTS_VALUE) {
+             // FIXME: sidx earliest_presentation_time is *PTS*, s.b.
+             // pts = frag_stream_info->sidx_pts;
+             dts = frag_stream_info->sidx_pts - sc->time_offset;
 diff --git a/libavformat/protocols.c b/libavformat/protocols.c
 index fb6fabd..a568d68 100644
 --- a/libavformat/protocols.c
